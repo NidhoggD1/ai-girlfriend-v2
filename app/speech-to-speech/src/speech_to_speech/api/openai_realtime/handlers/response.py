@@ -287,7 +287,19 @@ class ResponseHandler(RealtimeBaseHandler):
                 return []
         st = self._state(conn_id)
         events: list[ServerEvent] = []
+        # Text normally precedes TTS audio. Allocating the response here without
+        # announcing it makes begin_audio_response() believe it was already
+        # announced, so clients waiting for response.created drop the whole turn.
+        need_created = st.current_response_id is None
         resp_id, item_id = self._ensure_response(conn_id)
+        if need_created:
+            events.append(
+                ResponseCreatedEvent(
+                    type="response.created",
+                    event_id=self._next_event_id(),
+                    response=self._build_response(conn_id, "in_progress"),
+                )
+            )
         st.last_item_id = item_id
         output_idx = 0
         if event.text:

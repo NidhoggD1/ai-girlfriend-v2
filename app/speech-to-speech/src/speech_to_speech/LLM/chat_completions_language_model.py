@@ -30,6 +30,7 @@ from speech_to_speech.LLM.base_openai_compatible_language_model import (
     BaseOpenAICompatibleHandler,
     ProviderEvent,
     TextDelta,
+    StreamTick,
     ToolCall,
     Usage,
 )
@@ -236,6 +237,7 @@ class ChatCompletionsApiModelHandler(BaseOpenAICompatibleHandler):
         raw_text = ""
         output_was_truncated = False
         for chunk in api_response:
+            yield StreamTick()
             # Usage-only trailing chunk (choices == []) when include_usage is set.
             if chunk.usage is not None:
                 usage = Usage(

@@ -1,0 +1,7 @@
+.routing-control { margin: 14px 0; padding: 12px; border: 1px solid #88745166; border-radius: 10px; font: 13px/1.6 system-ui,sans-serif; }
+.routing-control label { display: flex; align-items: center; gap: 9px; font-weight: 600; cursor: pointer; }
+.routing-control input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: #ac873e; }
+.routing-control strong { display: block; margin-top: 6px; font-size: 12px; }
+.routing-control p { margin: 5px 0 0; font-size: 12px; opacity: .8; }
+.routing-control.is-forced { border-color: #bd8c32; background: #b58b2914; }
+.routing-control.is-forced strong { color: #bd8c32; }

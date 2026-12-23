@@ -167,9 +167,9 @@ class AudioHandler(RealtimeBaseHandler):
 
         When ``handle_response_create`` already allocated the response,
         ``current_response_id`` is set and no duplicate event is emitted.
-        For the implicit-response path (VAD -> STT -> LLM -> TTS, no
-        ``response.create``), ``current_response_id`` is still ``None``
-        and the event is emitted here on the first audio chunk.
+        For the implicit-response path, assistant text can announce the response
+        before audio. If neither text nor response.create has announced it yet,
+        the event is emitted here on the first audio chunk.
 
         Returns ``(response_id, item_id, events)``. Shared by both
         transports: the WebSocket path appends the base64 audio delta to the

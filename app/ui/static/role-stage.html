@@ -1,0 +1,94 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>角色试映室</title>
+<style>*{box-sizing:border-box}body{margin:0;background:#180f1d;color:#fff;font:15px system-ui,sans-serif}video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0;transition:none}video.active{opacity:1}footer{position:absolute;inset:auto 0 0;padding:4vw;background:linear-gradient(transparent,#140d1de8);text-shadow:0 1px 6px #000}h1{font:400 clamp(22px,3vw,42px) serif;margin:8px 0}small{letter-spacing:.14em;color:#eddbf7}button{font:inherit;color:inherit;background:#261a2bcc;border:1px solid #ffffff55;border-radius:24px;padding:7px 15px;cursor:pointer}body.embedded footer{padding:18px}body.embedded #controls{display:none}</style>
+<video muted loop playsinline></video><video muted loop playsinline></video><footer><small id="name"></small><h1 id="label">正在准备角色…</h1><div id="controls"><button data-key="idle">待机</button> <button data-key="listen">倾听 / 打断演示</button> <button data-key="speak">说话</button> <button id="demo">演示一轮</button> <button id="qa">无麦克风自检</button><pre id="report" style="white-space:pre-wrap"></pre></div><span id="status" role="status"></span></footer><script>
+const label=document.querySelector('#label');
+const embedded=parent!==window, local=/*EMBED*/null, base=local?'':'/role-assets/';
+const videos=[...document.querySelectorAll('video')], labels={idle:'我在。',listen:'正在听你说',speak:'正在回应你'};
+let manifest,active=0,key='',generation=0,timers=[],qaRun=0,qaSource=null;
+function stopDemo(){qaRun++;if(qaSource){qaSource.onended=null;try{qaSource.stop()}catch{}qaSource=null}timers.forEach(clearTimeout);timers=[]}
+function firstFrame(video){
+ if(!video.requestVideoFrameCallback)return Promise.resolve(video.readyState>=2);
+ return new Promise(resolve=>{
+   const id=video.requestVideoFrameCallback(()=>{clearTimeout(timeout);resolve(true)});
+   const timeout=setTimeout(()=>{video.cancelVideoFrameCallback(id);resolve(false)},1500);
+ })
+}
+async function pose(next){
+ if(!manifest||!Object.hasOwn(labels,next)||key===next)return;
+ const old=key;key=next;const token=++generation;
+ label.textContent=labels[next];document.body.dataset.pose=next;
+ const url=new URL(base+(manifest.clips[next]||manifest.clips.idle),location.href).href;
+ const current=videos[active],other=videos.find(v=>v.src===url);
+ // Freeze the visible speaking frame immediately; keep it on screen until the
+ // replacement has a decoded frame. Never fade two layers towards black.
+ if(old==='speak' && next!=='speak')current.pause();
+ try{
+ if(current.src===url&&current.classList.contains('active')){
+   await current.play();return;
+ }
+ for(const v of videos)if(v!==current&&v!==other)v.pause();
+ const ready=firstFrame(other);await other.play();
+ if(token!==generation)return;
+ if(!await ready)throw Error('首帧超时');
+ if(token!==generation)return;
+ current.classList.remove('active');other.classList.add('active');if(other!==current)current.pause();active=videos.indexOf(other);
+ document.querySelector('#status').textContent='';
+ }catch(e){if(token===generation){key='';document.querySelector('#status').textContent='素材未显示：'+e.message}}
+}
+async function init(){
+ manifest=local||await fetch(base+'role.json',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error();return r.json()});
+ // Keep a paused, preloaded element per distinct action instead of reloading
+ // the same decoder and URL on each interruption.
+ const urls=[...new Set(Object.values(manifest.clips))];
+ for(let i=0;i<urls.length;i++){
+   if(!videos[i]){const v=videos[0].cloneNode(false);document.body.prepend(v);videos.push(v)}
+   videos[i].muted=true;videos[i].preload='auto';videos[i].src=new URL(base+urls[i],location.href).href;
+ }
+ document.querySelector('#name').textContent='ROLE STUDY　/　'+manifest.name;
+ if(embedded){document.body.classList.add('embedded');const sync=()=>pose(parent.readRolePose());window.addEventListener('role-pose-change',sync);sync();setInterval(sync,100)}else pose('idle');
+}
+document.querySelectorAll('[data-key]').forEach(b=>b.onclick=()=>{stopDemo();pose(b.dataset.key)});
+document.querySelector('#demo').onclick=()=>{stopDemo();pose('idle');for(const [ms,k] of [[1000,'listen'],[3500,'speak'],[7100,'idle']])timers.push(setTimeout(()=>pose(k),ms))};
+// Local acceptance probe: exercises the actual media elements and Web Audio
+// end/stop events. No microphone, server request, or audible speaker output.
+document.querySelector('#qa').onclick=async()=>{
+ stopDemo();const run=qaRun,out=document.querySelector('#report'),stats=[];
+ let ac;const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+ async function step(k){
+   if(run!==qaRun)throw Error('已取消');
+   const start=performance.now();await pose(k);const switchMs=performance.now()-start;
+   if(run!==qaRun)throw Error('已取消');
+   const v=videos[active];
+   if(key!==k||!v.classList.contains('active')||v.readyState<2||v.paused)throw Error(k+' 未显示');
+   const q=()=>v.getVideoPlaybackQuality?.();
+   const before=q(),t=v.currentTime;await sleep(280);
+   if(run!==qaRun)throw Error('已取消');
+   if(v.currentTime===t)throw Error(k+' 画面未推进');
+   const after=q();stats.push(k+'：切换 '+Math.round(switchMs)+' ms；采样丢帧 '+(before&&after?(after.droppedVideoFrames-before.droppedVideoFrames)+'/'+(after.totalVideoFrames-before.totalVideoFrames):'不可用'));
+ }
+ try{
+ ac=new AudioContext();await ac.resume();out.textContent='正在检测，请保持窗口可见…';
+ await step('idle');await step('listen');
+ for(const interrupt of [false,true]){
+   if(run!==qaRun)throw Error('已取消');
+   const src=ac.createBufferSource();src.buffer=ac.createBuffer(1,ac.sampleRate*1.4,ac.sampleRate);src.connect(ac.destination);
+   qaSource=src;let end;const ended=new Promise(r=>end=r);
+   src.onended=end;src.start();await step('speak');
+   const stopAt=performance.now();if(interrupt)src.stop();
+   await Promise.race([ended,sleep(2200).then(()=>{throw Error('音轨结束事件超时')})]);
+   if(run!==qaRun)throw Error('已取消');
+   const endedAt=performance.now(),speaking=videos[active];
+   qaSource=null;const next=step(interrupt?'listen':'idle');
+   const frozen=duplicateClip() || speaking.paused;
+   if(!frozen)throw Error('音轨结束后说话视频未暂停');
+   stats.push((interrupt?'打断→音轨 ended '+Math.round(endedAt-stopAt)+' ms；':'自然结束；')+'ended→暂停调用 '+(performance.now()-endedAt).toFixed(1)+' ms');
+   await next;
+   function duplicateClip(){return manifest.clips.speak===undefined}
+
+ }
+ out.textContent='通过：自然播完、说话中打断。短窗口指标，不等于全程无跳帧。\n'+stats.join('\n');
+ }catch(e){if(run===qaRun)out.textContent='未通过：'+e.message}
+ finally{if(ac)await ac.close();if(run===qaRun){qaSource=null;pose('idle')}}
+};
+init().catch(()=>{label.textContent='角色包未就绪';document.querySelector('#status').textContent='请先运行 build-role-pack.py。'});
+</script></html>

@@ -16,6 +16,13 @@ const elements = {
   avatarPlaceholder: $("#avatarPlaceholder"),
   avatarVideo: $("#avatarVideo"),
   avatarDriverServiceLabel: $("#avatarDriverServiceLabel"),
+  avatarBackendSelect: $("#avatarBackendSelect"),
+  avatarBackendState: $("#avatarBackendState"),
+  avatarBackendNote: $("#avatarBackendNote"),
+  applyAvatarBackend: $("#applyAvatarBackend"),
+  previewAvatarBackend: $("#previewAvatarBackend"),
+  avatarBackendPreview: $("#avatarBackendPreview"),
+  useProjectDemoAvatar: $("#useProjectDemoAvatar"),
   characterName: $("#characterName"),
   composer: $("#composer"),
   composerHint: $("#composerHint"),
@@ -27,6 +34,7 @@ const elements = {
   idleVideoInput: $("#idleVideoInput"),
   idleVideoName: $("#idleVideoName"),
   llmApiKey: $("#llmApiKey"),
+  llmAuthRequired: $("#llmAuthRequired"),
   llmBaseUrl: $("#llmBaseUrl"),
   llmModel: $("#llmModel"),
   llmModelPresets: $("#llmModelPresets"),
@@ -114,6 +122,8 @@ const state = {
   inputSource: null,
   inputSink: null,
   activeResponseId: null,
+  ignoredResponseIds: new Set(),
+  suppressResponseUntilCreated: false,
   recordingRequested: false,
   // 本轮语音是否已经收到过服务端的任何回应（转写 / 回复 / 音频）。
   // 超时提示只在"说完了但服务端一点反应都没有"时才该出现。
@@ -143,6 +153,7 @@ class PcmStreamPlayer {
     this.context = null;
     this.cursor = 0;
     this.sources = new Set();
+    this.generation = 0;
   }
 
   async activate() {
@@ -155,7 +166,9 @@ class PcmStreamPlayer {
   }
 
   async enqueue(base64Pcm) {
+    const generation = this.generation;
     await this.activate();
+    if (generation !== this.generation) return;
     const bytes = Uint8Array.from(atob(base64Pcm), (character) => character.charCodeAt(0));
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const sampleCount = Math.floor(bytes.byteLength / 2);
@@ -171,11 +184,26 @@ class PcmStreamPlayer {
     const startAt = Math.max(this.context.currentTime + 0.025, this.cursor);
     source.start(startAt);
     this.cursor = startAt + buffer.duration;
-    this.sources.add(source);
-    source.addEventListener("ended", () => this.sources.delete(source), { once: true });
+    this.sources.add(source);globalThis.rolePoseChanged?.();
+    source.addEventListener("ended", () => {this.sources.delete(source);globalThis.rolePoseChanged?.()}, { once: true });
+  }
+
+  async enqueueWavUrl(url) {
+    if(!/^\/media\/audio\/reply-[a-f0-9]{32}\.wav$/.test(url))throw Error('无效的本轮语音地址');
+    const generation=this.generation;
+    const response=await fetch(url);if(!response.ok)throw Error('本轮语音暂不可用');
+    const bytes=await response.arrayBuffer();await this.activate();
+    if(generation!==this.generation)return;
+    const buffer=await this.context.decodeAudioData(bytes);
+    if(generation!==this.generation)return;
+    const source=this.context.createBufferSource();source.buffer=buffer;source.connect(this.context.destination);
+    const startAt=Math.max(this.context.currentTime+.025,this.cursor);
+    source.start(startAt);this.cursor=startAt+buffer.duration;this.sources.add(source);globalThis.rolePoseChanged?.();
+    source.addEventListener('ended',()=>{this.sources.delete(source);globalThis.rolePoseChanged?.()},{once:true});
   }
 
   stop() {
+    this.generation += 1;
     for (const source of this.sources) {
       try {
         source.stop();
@@ -184,14 +212,28 @@ class PcmStreamPlayer {
       }
     }
     this.sources.clear();
+    globalThis.rolePoseChanged?.();
     this.cursor = this.context?.currentTime || 0;
   }
 }
 
 const audioPlayer = new PcmStreamPlayer();
-
-
-
+// Opt-in stage: preserve production avatar settings and the normal UI.
+if (new URLSearchParams(location.search).get('role') === '1') {
+  window.readRolePose = () => {
+    const presence = elements.presenceState?.textContent?.trim();
+    if (presence === '正在倾听') return 'listen';
+    if (audioPlayer.sources.size || globalThis.assistantReplyOutput?.playingAudio ||
+        (!elements.resultVideo?.paused && elements.resultVideo?.readyState >= 2)) return 'speak';
+    return 'idle';
+  };
+  const frame = document.createElement('iframe');
+  window.rolePoseChanged = () => frame.contentWindow?.dispatchEvent(new Event('role-pose-change'));
+  frame.title = '角色动作舞台';
+  frame.src = '/role-stage.html';
+  frame.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;border:0;z-index:3;pointer-events:none';
+  document.querySelector('.stage-frame').append(frame);
+}
 
 function showToast(message, duration = 3200) {
   clearTimeout(state.toastTimer);
@@ -202,6 +244,7 @@ function showToast(message, duration = 3200) {
 
 function setPresence(label) {
   if (elements.presenceState) elements.presenceState.textContent = label;
+  globalThis.rolePoseChanged?.();
 }
 
 function clearVoiceResultTimeout() {
@@ -362,6 +405,27 @@ function addHistory(role, text) {
 }
 
 function updateServices(services) {
+  const routing = services?.routing;
+  const dotStatus = document.querySelector('#dotRoutingStatus');
+  const taskStatus = document.querySelector('#dotTaskStatus');
+  if (dotStatus) {
+    const labels = {not_configured: '未配置', configured_unverified: '已配置，未验证', invalid_config: '配置异常', unavailable: '不可用', browser_online: '文字桥接在线', browser_offline: '文字桥接离线'};
+    const diagnostic = routing?.diagnostics;
+    const stages = {ready: '页面就绪', composer_missing: '未找到输入框', user_draft: '等待清空草稿'};
+    const detail = diagnostic?.version ? ` · v${diagnostic.version} · ${stages[diagnostic.pageState] || '尚未收到页面心跳'}` : '';
+    dotStatus.textContent = routing?.enabled ? (routing.effectiveMode === 'force' ? '强制转发 · ' : '转发已关闭 · ') + (labels[routing.dot] || '状态未知') + detail : '调度未启用';
+  }
+  if (taskStatus) {
+    const latest = routing?.recentTasks?.[0];
+    const labels = {created: '已登记', sending: '正在转交', not_configured: '未发送：Dot 未配置',
+      accepted: '通道已受理，尚未完成', completed: '通道已返回结果', failed: '任务失败',
+      delivery_unknown: '送达状态未知', relay_error: '通道错误', unconfirmed: '未确认送达',
+      queued: '等待文字桥接发送', browser_sending: '浏览器正在发送', sent_to_dot: '文字已发送，结果请在 Dot 查看',
+      browser_blocked: '页面不可用，未发送', expired: '已过期，未发送',
+      dot_progress: 'Dot 已回传进度', dot_needs_input: 'Dot 需要你确认',
+      dot_completed: 'Dot 已回传完成结果', dot_failed: 'Dot 已回传失败结果'};
+    taskStatus.textContent = latest ? `最近转交：${labels[latest.status] || latest.status} · ${latest.id}` : '尚无转交任务。';
+  }
   // 三项：语言模型（走 DSH bridge 到外部厂商）、语音管线、口型引擎
   ["llm", "realtime", "avatar_driver"].forEach((name) => {
     const online =
@@ -536,16 +600,18 @@ function setBusy(busy) {
   state.busy = Boolean(busy);
   elements.messageInput.disabled = state.busy;
   elements.sendButton.disabled = state.busy;
-  elements.voiceButton.disabled = state.busy || state.socket?.readyState !== WebSocket.OPEN;
+  // Recording is also the barge-in control; never disable it just because
+  // an answer is being generated or the browser still has queued audio.
+  elements.voiceButton.disabled = state.socket?.readyState !== WebSocket.OPEN;
   elements.composer.classList.toggle("busy", state.busy);
   elements.composerHint.textContent = state.busy
-    ? "正在生成声画同步成片，请稍等……"
-    : "Enter 发送 · Shift + Enter 换行";
+    ? (state.config?.services?.realtime ? "正在生成回复，请稍等……" : "正在生成文字回复，请稍等……")
+    : (state.config?.services?.realtime ? "Enter 发送 · Shift + Enter 换行" : "文字模式 · Enter 发送 · Shift + Enter 换行");
 }
 
 function socketUrl() {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${location.host}/ws/chat?client_id=${encodeURIComponent(socketClientId)}`;
+  return `${protocol}//${location.host}/ws/chat?client_id=${encodeURIComponent(socketClientId)}${globalThis.readRolePose ? "&role=1" : ""}`;
 }
 
 function sendSocket(payload) {
@@ -683,12 +749,13 @@ function renderProviderList() {
 
   const current = providers.find((item) => item.id === active);
   elements.llmProviderStatus.textContent = current
-    ? (current.hasApiKey ? `${current.label} · ${current.model}` : `${current.label} · 等待密钥`)
+    ? (current.hasApiKey || current.authRequired === false ? `${current.label} · ${current.model}` : `${current.label} · 等待密钥`)
     : "未配置";
 }
 
 /** 换提供方：自动填地址、刷新可选模型。自定义的则放开名称和地址让用户自己写。 */
 function selectPreset(presetId, keepModel) {
+  elements.llmAuthRequired.checked = true;
   const preset = PROVIDER_PRESETS.find((item) => item.id === presetId);
   editingProviderId = presetId;
   editingIsCustom = !preset;
@@ -743,6 +810,7 @@ function openProviderEditor(provider, custom) {
   }
 
   elements.llmApiKey.value = "";
+  elements.llmAuthRequired.checked = provider?.authRequired !== false;
   elements.llmApiKey.placeholder = provider?.hasApiKey ? "已保存，留空则保持不变" : "在这里填密钥";
   elements.clearLlmApiKey.disabled = !provider?.hasApiKey;
   elements.providerEditor.hidden = false;
@@ -803,7 +871,7 @@ async function saveLlmProvider() {
     return;
   }
   const existing = (state.llmProvider?.providers || []).find((item) => item.id === editingProviderId);
-  if (!apiKey && !existing?.hasApiKey) {
+  if (elements.llmAuthRequired.checked && !apiKey && !existing?.hasApiKey) {
     showToast("请先填写 API Key。");
     elements.llmApiKey.focus();
     return;
@@ -820,6 +888,7 @@ async function saveLlmProvider() {
         baseUrl,
         model,
         apiKey: apiKey || undefined,
+        authRequired: elements.llmAuthRequired.checked,
         custom: editingIsCustom,
         activate: true,
       },
@@ -895,6 +964,12 @@ function scheduleSocketReconnect() {
 }
 
 function connectSocket() {
+  if (!state.config?.services?.realtime) {
+    elements.voiceButton.disabled = true;
+    elements.voiceLabel.textContent = "语音未启动";
+    if (!state.busy) setPresence("文字模式", "listen");
+    return;
+  }
   if (
     state.socket?.readyState === WebSocket.CONNECTING ||
     state.socket?.readyState === WebSocket.OPEN
@@ -945,6 +1020,34 @@ function responseIdFromEvent(event) {
   return String(event.response_id || event.response?.id || "").trim();
 }
 
+function interruptForVoiceInput({cancelServer = true} = {}) {
+  globalThis.dispatchEvent?.(new Event('assistant:user-input'));
+  const id = state.activeResponseId;
+  if (id) {
+    state.ignoredResponseIds.add(id);
+    while (state.ignoredResponseIds.size > 32) state.ignoredResponseIds.delete(state.ignoredResponseIds.values().next().value);
+  }
+  const generating = state.responseOpen || state.busy;
+  // Silence output synchronously, before getUserMedia/resume can yield.
+  audioPlayer.stop();
+  globalThis.assistantReplyOutput?.stop();
+  clearSegmentQueue();
+  state.playbackRequest += 1;
+  elements.resultVideo?.pause();
+  state.responseOpen = false;
+  state.activeResponseId = null;
+  state.suppressResponseUntilCreated = true;
+  setBusy(false);
+  if (cancelServer && generating && state.socket?.readyState === WebSocket.OPEN) sendSocket({type: 'response.cancel'});
+}
+
+function shouldIgnoreResponseEvent(event) {
+  const id = responseIdFromEvent(event);
+  if (id && state.ignoredResponseIds.has(id)) return true;
+  if (state.suppressResponseUntilCreated && event.type?.startsWith('response.') && event.type !== 'response.created') return true;
+  return false;
+}
+
 function isCurrentResponseEvent(event) {
   if (!state.responseOpen) return false;
   const responseId = responseIdFromEvent(event);
@@ -952,6 +1055,7 @@ function isCurrentResponseEvent(event) {
 }
 
 function ensureResponseOpen(event) {
+  globalThis.dispatchEvent?.(new Event('assistant:user-input'));
   const responseId = responseIdFromEvent(event);
   if (
     state.responseOpen &&
@@ -975,9 +1079,19 @@ function ensureResponseOpen(event) {
 
 async function handleRealtimeEvent(event) {
   const type = event.type || "";
+  if (shouldIgnoreResponseEvent(event)) return;
 
   if (type === "session.created") {
     setPresence("在线", "listen");
+    return;
+  }
+
+  if (type === 'input_audio_buffer.speech_started') {
+    if (state.handsFree && (state.responseOpen || audioPlayer.sources.size > 0)) {
+      // Server VAD already owns cancellation here; only silence browser output.
+      interruptForVoiceInput({cancelServer: false});
+    }
+    if (state.handsFree) setPresence('正在倾听');
     return;
   }
 
@@ -1006,6 +1120,8 @@ async function handleRealtimeEvent(event) {
   }
 
   if (type === "response.created") {
+    state.suppressResponseUntilCreated = false;
+    clearSegmentQueue();
     markVoiceTurnAnswered();
     ensureResponseOpen(event);
     setPresence("正在回应", "think");
@@ -1018,7 +1134,7 @@ async function handleRealtimeEvent(event) {
     setPresence("正在说话", "voice");
     // 开着数字人时声音跟着成片走，这里不放，否则会和视频里的声音重叠；
     // 关掉数字人（纯对话）就得靠这条流直接发声。
-    if (!state.lipsyncEnabled && event.delta) {
+    if ((!state.lipsyncEnabled || globalThis.readRolePose) && event.delta) {
       audioPlayer.enqueue(event.delta).catch(() => {});
     }
     return;
@@ -1045,9 +1161,11 @@ async function handleRealtimeEvent(event) {
   if (type === "response.done") {
     if (!isCurrentResponseEvent(event)) return;
     refreshAffinity();
-    if (state.responseText) addHistory("assistant", state.responseText);
+    if (state.responseText) {
+      addHistory("assistant", state.responseText);
+    }
     state.responseOpen = false;
-    if (!state.lipsyncEnabled) {
+    if (!state.lipsyncEnabled || globalThis.readRolePose) {
       // 纯对话：声音已经在播，这一轮到此为止
       setPresence("在线", "listen");
       setBusy(false);
@@ -1057,11 +1175,6 @@ async function handleRealtimeEvent(event) {
     setPresence("等待口型", "lipsync");
     settleDialogue();
     return;
-  }
-
-  if (type === "response.created") {
-    // 新一轮开始：上一轮残留的片段作废，否则会串台
-    clearSegmentQueue();
   }
 
   if (type === "lipsync.queued" || type === "heygem.queued") {
@@ -1112,6 +1225,7 @@ async function handleRealtimeEvent(event) {
     setBusy(false);
     restoreIdleAvatar();
     showToast(event.reason || "本轮没有生成口型。");
+    if(event.audioFallbackUrl)audioPlayer.enqueueWavUrl(event.audioFallbackUrl).catch(e=>showToast(e.message));
     return;
   }
 
@@ -1122,6 +1236,7 @@ async function handleRealtimeEvent(event) {
     setPresence("口型失败", "listen");
     setBusy(false);
     showToast(`口型生成失败：${event.message}`, 5200);
+    if(event.audioFallbackUrl)audioPlayer.enqueueWavUrl(event.audioFallbackUrl).catch(e=>showToast(e.message));
     return;
   }
 
@@ -1238,6 +1353,43 @@ async function playRenderedVideo() {
   }
 }
 
+const externalRepliesShown = new Set();
+globalThis.assistantShowExternalReply = output => {
+  expandDialogue();
+  setTurnLabel(`Dot 任务回复 · ${output.taskId}`, false);
+  setAssistantText(output.text, false);
+  if (!externalRepliesShown.has(output.id)) {
+    externalRepliesShown.add(output.id);
+    addHistory('assistant', output.text);
+  }
+};
+globalThis.assistantPlayReplyVideo = async (url, signal) => {
+  state.latestResultUrl = url;
+  const video = elements.resultVideo;
+  const stop = () => {if (state.latestResultUrl === url) restoreIdleAvatar();};
+  signal.addEventListener('abort', stop, {once: true});
+  try {
+    if (signal.aborted) throw Error('播放已停止');
+    await playRenderedVideo();
+    if (signal.aborted || video.paused) throw Error('数字人视频未开始播放');
+    if (!video.ended) await new Promise((resolve, reject) => {
+      const done = () => {cleanup(); resolve();};
+      const fail = () => {cleanup(); reject(Error('数字人视频播放中断'));};
+      const cleanup = () => {
+        video.removeEventListener('ended', done); video.removeEventListener('error', fail);
+        signal.removeEventListener('abort', fail);
+      };
+      video.addEventListener('ended', done, {once: true});
+      video.addEventListener('error', fail, {once: true});
+      signal.addEventListener('abort', fail, {once: true});
+      if (signal.aborted) fail();
+    });
+  } finally {
+    signal.removeEventListener('abort', stop);
+    if (state.latestResultUrl === url) restoreIdleAvatar();
+  }
+};
+
 function textToPcm16(floatSamples, inputRate, outputRate = 16000) {
   if (inputRate === outputRate) {
     return Int16Array.from(floatSamples, (sample) =>
@@ -1279,10 +1431,15 @@ function pcmToBase64(pcm) {
 // 都存在 localStorage，刷新后保持上次的选择。
 
 function applyLipsyncToggle() {
+  if (globalThis.readRolePose) {
+    elements.lipsyncToggle.disabled=true;
+    elements.lipsyncToggle.title='角色包使用预制动作，不启动口型生成';
+    return;
+  }
   const on = state.lipsyncEnabled;
   elements.lipsyncToggle.setAttribute("aria-pressed", String(on));
   elements.lipsyncToggle.title = on
-    ? "数字人开启：会生成口型画面，一轮十几秒"
+    ? "数字人开启：非实时后端等待完整视频，可能需要数十秒"
     : "纯对话：只出声不生成画面，快很多";
   // 关掉数字人时让待机画面继续循环，不要停在某一帧
   if (!on) {
@@ -1291,17 +1448,63 @@ function applyLipsyncToggle() {
   }
 }
 
-function toggleLipsync() {
-  state.lipsyncEnabled = !state.lipsyncEnabled;
-  localStorage.setItem("lipsyncEnabled", state.lipsyncEnabled ? "1" : "0");
-  applyLipsyncToggle();
-  // 告诉服务端这一轮之后要不要渲染口型
-  fetch("/api/lipsync-enabled", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled: state.lipsyncEnabled }),
-  }).catch(() => {});
-  showToast(state.lipsyncEnabled ? "数字人已开启。" : "已切到纯对话，响应会快很多。");
+async function toggleLipsync() {
+  if(state.busy || state.recording || state.backendSwitching){showToast('请先结束当前交互。');return;}
+  elements.lipsyncToggle.disabled=true;
+  try {
+    const r=await fetch('/api/lipsync-enabled',{method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({enabled:!state.lipsyncEnabled})});
+    const data=await r.json();if(!r.ok)throw Error(data.detail||'开关保存失败');
+    state.lipsyncEnabled=data.enabled===true;
+    localStorage.setItem('lipsyncEnabled',state.lipsyncEnabled?'1':'0');applyLipsyncToggle();
+    showToast(state.lipsyncEnabled?'数字人已开启；非实时后端需等待视频生成。':'已切到纯语音。');
+  }catch(e){showToast(e.message);}finally{elements.lipsyncToggle.disabled=false;}
+}
+
+function renderAvatarBackend(payload) {
+  if(!elements.avatarBackendSelect || !payload)return;
+  state.config=state.config||{};state.config.avatarBackend=payload;
+  state.avatarBackendDirty=false;
+  elements.avatarBackendSelect.replaceChildren(...(payload.options||[]).map(item=>{
+    const option=document.createElement('option');option.value=item.id;option.textContent=item.label;
+    option.disabled=!item.available;return option;
+  }));
+  elements.avatarBackendSelect.value=payload.selected;
+  const labels={off:'未启动',ready:'就绪',starting:'启动中',stopping:'释放中',error:'故障',unmanaged:'需重启项目'};
+  elements.avatarBackendState.textContent=labels[payload.state]||payload.state;
+  if(elements.previewAvatarBackend)elements.previewAvatarBackend.disabled=!payload.ready;
+  const item=payload.options?.find(x=>x.id===payload.selected);
+  elements.avatarBackendNote.textContent=payload.error||item?.note||'请选择后端。';
+}
+
+async function applyAvatarBackendSelection() {
+  if(state.busy || state.recording || state.backendSwitching){showToast('请先结束当前交互。');return;}
+  const selected=elements.avatarBackendSelect.value;
+  state.backendSwitching=true;elements.applyAvatarBackend.disabled=true;
+  elements.avatarBackendState.textContent='切换中';
+  try{
+    const r=await fetch('/api/avatar-backend',{method:'PUT',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({backend:selected})});
+    const data=await r.json();if(!r.ok)throw Error(data.detail||'后端切换失败');
+    renderAvatarBackend(data);state.lipsyncEnabled=false;localStorage.setItem('lipsyncEnabled','0');applyLipsyncToggle();
+    showToast(selected==='none'?'数字人资源已释放。':'后端已就绪；导入角色视频后可开启顶部「数字人」。');
+  }catch(e){
+    showToast(e.message);
+    try{renderAvatarBackend(await (await fetch('/api/avatar-backend')).json());}catch{}
+  }finally{state.backendSwitching=false;elements.applyAvatarBackend.disabled=false;}
+}
+
+async function previewAvatarBackend() {
+  if(state.busy || state.recording || state.backendSwitching){showToast('请先结束当前交互。');return;}
+  state.backendSwitching=true;elements.previewAvatarBackend.disabled=true;
+  elements.avatarBackendNote.textContent='正在合成技术预览；非实时路径约需数十秒，不修改人物或聊天记忆。';
+  try{
+    const r=await fetch('/api/avatar-preview',{method:'POST'});const data=await r.json();
+    if(!r.ok)throw Error(data.detail||'预览失败');
+    elements.avatarBackendPreview.src=data.videoUrl;elements.avatarBackendPreview.hidden=false;
+    elements.avatarBackendNote.textContent='预览已生成，点击视频播放。正式人物选择未改变。';
+  }catch(e){elements.avatarBackendNote.textContent=e.message;showToast(e.message);}
+  finally{state.backendSwitching=false;elements.previewAvatarBackend.disabled=false;}
 }
 
 // ── 音色 ────────────────────────────────────────────────
@@ -1571,7 +1774,7 @@ function startHandsFree() {
   state.recordingRequested = true;
   // 高亮等录音真的起来了再点亮（见 startRecording 里 state.recording = true 之后），
   // 否则麦克风权限被拒时会一直亮着，看起来在听其实没有。
-  startRecording();
+  startRecording({interrupt: false});
 }
 
 /** 一轮结束后，免提模式要自动把麦克风重新打开继续听。 */
@@ -1581,7 +1784,8 @@ function maybeResumeHandsFree() {
   setTimeout(startHandsFree, 400);
 }
 
-async function startRecording() {
+async function startRecording({interrupt = true} = {}) {
+  if(state.backendSwitching){showToast('数字人后端切换／预览中，请稍候。');return;}
   if (
     !state.recordingRequested ||
     state.recording ||
@@ -1590,10 +1794,12 @@ async function startRecording() {
   ) {
     return;
   }
+  if (interrupt) interruptForVoiceInput();
   clearVoiceResultTimeout();
   state.voiceTurnAnswered = false;
   expandDialogue();
   state.recordingStarting = true;
+  elements.voiceLabel.textContent = '正在开启麦克风……';
   try {
     await audioPlayer.activate();
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -1712,18 +1918,65 @@ async function stopRecording({ expectReply = true } = {}) {
   }
 }
 
-function submitText() {
+async function submitText() {
+  if(state.backendSwitching){showToast('数字人后端切换／预览中，请稍候。');return;}
+  globalThis.dispatchEvent?.(new Event('assistant:user-input'));
   const text = elements.messageInput.value.trim();
-  if (!text) return;
+  if (!text || state.busy) return;
   clearVoiceResultTimeout();
   expandDialogue();
   audioPlayer.activate().catch(() => {});
-  if (!sendSocket({ type: "user.text", text })) return;
+  const realtimeReady = state.config?.services?.realtime && state.socket?.readyState === WebSocket.OPEN;
+  if (realtimeReady && !sendSocket({ type: "user.text", text })) return;
   addHistory("user", text);
   setTurnLabel(`你说：“${text}”`, true);
   elements.messageInput.value = "";
   elements.messageInput.style.height = "auto";
   setPresence("正在回应", "think");
+  if (!realtimeReady) {
+    const responseId = globalThis.crypto?.randomUUID?.() || String(Date.now());
+    ensureResponseOpen({response_id: responseId});
+    try {
+      const response = await fetch("/api/llm/v1/chat/completions", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          messages: [{role: "system", content: state.systemPrompt}, {role: "user", content: text}],
+          stream: false,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
+      await handleRealtimeEvent({
+        type: "response.output_audio_transcript.done", response_id: responseId,
+        transcript: payload.choices[0].message.content,
+      });
+      await handleRealtimeEvent({type: "response.done", response_id: responseId});
+        if (state.config?.services?.tts && globalThis.assistantReplyOutput) {
+          const playback = new AbortController();
+          const cancelPlayback = () => playback.abort();
+          globalThis.addEventListener('assistant:user-input', cancelPlayback, {once: true});
+          try {
+            const rendered = await fetch('/api/output/presentation', {
+              method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({text: payload.choices[0].message.content}), signal: playback.signal
+            });
+            if (!rendered.ok) throw Error('回复音频准备失败');
+            await globalThis.assistantReplyOutput.play(await rendered.json(), {signal: playback.signal});
+          } catch (error) {if (!playback.signal.aborted) showToast(`文字已保留：${error.message}`, 5000);}
+          finally {globalThis.removeEventListener('assistant:user-input', cancelPlayback);}
+        }
+        if (!state.activeResponseId || state.activeResponseId === responseId) {
+          setBusy(false); setPresence("在线", "listen");
+        }
+    } catch (error) {
+      state.responseOpen = false;
+      setBusy(false);
+      setPresence("请求失败", "listen");
+      setAssistantText("本轮未完成，请检查服务后重试。", false);
+      showToast(error.message, 6000);
+    }
+  }
 }
 
 function uploadAvatar(file) {
@@ -1865,7 +2118,9 @@ async function refreshStatus() {
     const response = await fetch("/api/status");
     const services = await response.json();
     if (state.config) state.config.services = services;
+    if(services.avatar_backend && !state.backendSwitching && !state.avatarBackendDirty)renderAvatarBackend(services.avatar_backend);
     updateServices(services);
+    if (services.realtime && !state.socket && !state.recording) connectSocket();
   } catch {
     showToast("无法读取本地服务状态。");
   }
@@ -1881,6 +2136,7 @@ async function initialize() {
     const response = await fetch("/api/config");
     const config = await response.json();
     state.config = config;
+    renderAvatarBackend(config.avatarBackend);
     state.avatarDriver = config.lipsync?.driver === "image" ? "image" : "video";
     updateAvatarDriverMode();
     if (typeof config.lipsync?.enabled === "boolean") {
@@ -1994,6 +2250,22 @@ window.addEventListener("blur", () => {
 
 elements.historyToggle.addEventListener("click", () => elements.history.classList.toggle("open"));
 elements.lipsyncToggle.addEventListener("click", toggleLipsync);
+elements.applyAvatarBackend?.addEventListener('click', applyAvatarBackendSelection);
+elements.previewAvatarBackend?.addEventListener('click', previewAvatarBackend);
+elements.useProjectDemoAvatar?.addEventListener('click', async()=>{
+  if(state.busy || state.recording || state.backendSwitching){showToast('请先结束当前交互。');return;}
+  elements.useProjectDemoAvatar.disabled=true;
+  try{
+    const r=await fetch('/api/avatar-demo',{method:'POST'});const data=await r.json();
+    if(!r.ok)throw Error(data.detail||'示例选择失败');
+    setAvatar(data.avatar);showToast('已选择项目技术示例；后续可随时上传正式人物视频。');
+  }catch(e){showToast(e.message);}finally{elements.useProjectDemoAvatar.disabled=false;}
+});
+elements.avatarBackendSelect?.addEventListener('change', () => {
+  state.avatarBackendDirty=true;
+  const item=state.config?.avatarBackend?.options?.find(x=>x.id===elements.avatarBackendSelect.value);
+  if(item) elements.avatarBackendNote.textContent=item.note+(item.unavailableReason?` ${item.unavailableReason}`:'');
+});
 elements.handsFreeToggle.addEventListener("click", toggleHandsFree);
 elements.settingsButton.addEventListener("click", openSettings);
 elements.settingsClose.addEventListener("click", closeSettings);
@@ -2003,6 +2275,19 @@ elements.addProvider.addEventListener("click", () => openProviderEditor(null, fa
 elements.addCustomProvider.addEventListener("click", () => openProviderEditor(null, true));
 elements.cancelProvider.addEventListener("click", closeProviderEditor);
 elements.providerKind.addEventListener("change", () => selectPreset(elements.providerKind.value));
+$("#testLlmProvider").addEventListener("click", async () => {
+  const button = $("#testLlmProvider"), status = $("#providerTestStatus");
+  button.disabled = true;
+  status.textContent = "正在发送文字测试请求…";
+  try {
+    const response = await fetch("/api/llm-provider/test", {method: "POST"});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
+    status.textContent = `${result.model} · ${result.elapsedMs} ms · ${result.reply}`;
+  } catch (error) {
+    status.textContent = `测试失败：${error.message}`;
+  } finally { button.disabled = false; }
+});
 elements.saveLlmProvider.addEventListener("click", saveLlmProvider);
 elements.clearLlmApiKey.addEventListener("click", clearLlmApiKey);
 elements.replayButton.addEventListener("click", playRenderedVideo);

@@ -4,6 +4,7 @@ from typing import Optional
 
 @dataclass
 class WhisperSTTHandlerArguments:
+    stt_initial_prompt: str = field(default="", metadata={"help": "Optional short ASR vocabulary context; never a transcript correction rule."})
     stt_model_name: str = field(
         default="distil-whisper/distil-large-v3",
         metadata={"help": "The pretrained Whisper model to use. Default is 'distil-whisper/distil-large-v3'."},

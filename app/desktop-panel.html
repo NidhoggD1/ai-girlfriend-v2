@@ -1,0 +1,33 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Assistant · 运行控制台</title>
+<style>
+body{margin:0;background:#10151c;color:#e5e9f0;font:16px/1.7 system-ui,sans-serif}main{max-width:880px;margin:48px auto;padding:24px}h1{font-size:30px;margin-bottom:4px}.muted{color:#99a9bb}button,a{font:inherit}button{padding:10px 24px;margin:8px 8px 8px 0;background:#96e6ca;color:#10251e;border:0;border-radius:8px;cursor:pointer}button.stop{background:#f5b3ad}button:disabled{opacity:.4;cursor:default}a{color:#96e6ca}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:24px 0}.card,.box{padding:18px;background:#1b2430;border:1px solid #354255;border-radius:12px}.card b{display:block;color:#96e6ca}.box{margin-top:16px}#error{color:#ffb7ae;white-space:pre-wrap}#state{font-size:24px}#models{white-space:pre-wrap}small{display:block}label{display:block}input{margin-right:8px}
+</style><main><p class="muted">LOCAL WORKSPACE · 仅管理本面板启动的服务</p><h1>AI Assistant 运行控制台</h1>
+<p id="state" role="status">正在连接控制器……</p><button id="start">启动项目</button><button id="stop" class="stop">停止并释放项目资源</button> <a href="http://127.0.0.1:7860/" target="_blank" rel="noopener">打开语音主界面 ↗</a>
+<p id="error" role="alert"></p><div class="grid" id="services"></div>
+<div class="box"><b>模型与转发</b><p id="ownership"></p><p id="models"></p><p id="routing"></p><small class="muted">模型服务就绪不等于模型已加载；首次对话按需加载。DeepSeek 等 API 配置保持不变。</small></div>
+<div class="box"><b>语音常驻资源</b><p id="ttsResources">等待语音资源状态……</p><small class="muted">这里只统计 TTS 进程自身的 PyTorch 显存分配器，不是整卡或项目总占用。空闲回收只释放未使用缓存，不卸载模型权重，也不操作其他应用。</small></div>
+<div class="box"><b>停止范围</b><p>只终止本次控制器亲自创建的进程树。若 Ollama 已由其他应用启动，本项目仅连接，不卸载其模型、不停止其服务。</p><p class="muted">停止不会删除模型、配置、聊天和记忆；无法撤回已发给 Dot 的任务。控制器自身保留以便再次启动，不加载模型。</p></div>
+<div class="box"><b>数字人后端（在主界面设置中切换）</b><p id="avatarResources">等待状态……</p><small class="muted">默认纯语音；主界面标明各后端是否实时及就绪状态。启停仅作用于项目持有的进程，不关闭WSL或其他发行版，不自动替换人物配置。</small></div>
+<p class="muted" id="updated"></p></main><script>
+const token = "__TOKEN__";
+const $ = id => document.getElementById(id);
+let busy=false, actionError='';
+const labels={stopped:'已停止',starting:'正在启动／等待服务就绪',running:'运行中',stopping:'正在释放资源',error:'启动或运行故障'};
+async function refresh(){
+ try{
+  const r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error('状态读取失败');const s=await r.json();
+  $('state').textContent=labels[s.state]||s.state;$('error').textContent=actionError||s.error;
+  $('start').disabled=busy||!['stopped','error'].includes(s.state);$('stop').disabled=busy||!s.owned;
+  $('services').replaceChildren(...Object.entries(s.services).map(([name,value])=>{const div=document.createElement('div');div.className='card';const b=document.createElement('b');b.textContent=value;div.append(name,b);return div}));
+  $('ownership').textContent=s.modelOwnership;$('models').textContent=s.models.length?s.models.map(m=>`${m.name} · 模型显存 ${m.vramGiB} GiB`).join('\n'):'本面板未持有驻留模型／外部模型不管理';
+  $('routing').textContent=`转发开关：${s.routing==='force'?'强制转发开启':s.routing==='off'?'关闭，本地/API 回复':s.routing} ｜ Dot：${s.dot}`;
+  const t=s.ttsResources,g=t?.gpuAllocator;
+  $('avatarResources').textContent=s.avatar?.enabled?`项目已持有数字人引擎：${s.avatar.state}；${s.avatar.scope}`:'后端由语音主界面管理：设置 → 数字人后端。请以主界面的实时状态为准。';
+  $('ttsResources').textContent=g?`TTS 已分配 ${g.allocated_mib} MiB ｜ 保留 ${g.reserved_mib} MiB ｜ 未用保留缓存 ${g.unused_reserved_mib} MiB；音色缓存 ${t.voicePromptCacheEntries??0} 份；${t.idleTrimSeconds?`空闲 ${t.idleTrimSeconds} 秒后按需回收`:'自动回收关闭'}，累计 ${t.idleTrimCount??0} 次。`:'未提供 CUDA 分配器数据（服务启动中、非 CUDA 模式或控制器待更新）。';
+  $('updated').textContent='最后更新：'+new Date().toLocaleTimeString();
+ }catch(e){$('state').textContent='控制器连接中断';$('error').textContent=e.message;$('start').disabled=true;$('stop').disabled=true}
+}
+async function action(name){busy=true;actionError='';$('start').disabled=$('stop').disabled=true;try{const r=await fetch('/'+name,{method:'POST',headers:{'X-Control-Token':token}});if(!r.ok)throw Error((await r.json()).error)}catch(e){actionError=e.message}finally{busy=false;await refresh()}}
+$('start').onclick=()=>action('start');$('stop').onclick=()=>action('stop');refresh();setInterval(()=>{if(!busy)refresh()},3000);
+</script></html>

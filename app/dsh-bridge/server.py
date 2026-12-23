@@ -66,6 +66,7 @@ _store = None
 _index_lock = threading.Lock()
 _memory_jobs = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory-index")
 _index_error = ""
+_native_model = ""
 
 
 @app.on_event("startup")
@@ -73,6 +74,9 @@ def warm_memory():
     def warm():
         global _index_error
         try:
+            if not long_term_store().embeddings.model_path.is_dir():
+                _index_error = "未安装语义模型；会话保存与人工事实记忆可用。"
+                return
             long_term_store().embeddings.encode(["记忆检索准备"])
             update_memory_index(None)
         except Exception:
@@ -83,10 +87,47 @@ def warm_memory():
 def long_term_store():
     global _store
     if _store is None:
-        home = Path(_cfg.get("dsh_home") or HERE / "dsh-home")
+        home = backend_home()
         model = HERE.parent.parent / "AI-Girlfriend-Models/memory/multilingual-e5-small"
         _store = MemoryStore(home / "long-term-memory.sqlite", LocalEmbeddings(model))
     return _store
+
+
+def backend_home() -> Path:
+    if _cfg.get("backend", "dsh") == "native":
+        return Path(_cfg.get("native_home") or HERE / "native-home")
+    return Path(_cfg.get("dsh_home") or HERE / "dsh-home")
+
+
+def native_history_path() -> Path:
+    return backend_home() / "conversation.json"
+
+
+def sync_dot_memory():
+    """Task journal is durable first; SQLite recall can be rebuilt after failures."""
+    if _cfg.get('backend') != 'native':
+        return False
+    try:
+        from routing import _queue_lock
+        with _queue_lock:
+            store = long_term_store()
+            task_dir = routing_paths()[1]
+            changed = False
+            for path in sorted(task_dir.glob('*.json'), reverse=True)[:100]:
+                task = read_json(path)
+                if task.get('route') == 'dot':
+                    changed = store.record_delegation(task) or changed
+        if changed and store.embeddings.model_path.is_dir():
+            _memory_jobs.submit(update_memory_index, None)
+        return True
+    except Exception:
+        logger.warning('Dot 委托记忆暂未同步；持久化任务仍保留，下次对话重试')
+        return False
+
+
+def delegation_notice(task):
+    from delegation_output import task_notice
+    return task_notice(task)
 
 
 def update_memory_index(provider):
@@ -117,7 +158,8 @@ def update_memory_index(provider):
 @app.get("/memory")
 def list_memories():
     store = long_term_store()
-    return {"facts": store.facts(), "stats": store.stats(), "message": _index_error}
+    sync_dot_memory()
+    return {"facts": store.facts(), "stats": store.stats(), "delegations": store.delegations(), "message": _index_error}
 
 
 class FactInput(BaseModel):
@@ -150,6 +192,8 @@ def search_memories(q: str):
 def load_config() -> dict[str, Any]:
     """配置优先级：环境变量 > config.json > 默认值。"""
     cfg: dict[str, Any] = {
+        "backend": "dsh",
+        "routing_enabled": os.getenv("COMPANION_ROUTING", "0") == "1",
         "provider": "deepseek-official",
         "model": "deepseek-v4-flash",
         "base_url": "",
@@ -166,6 +210,7 @@ def load_config() -> dict[str, Any]:
         except (OSError, json.JSONDecodeError) as exc:
             logger.warning("config.json 读不了（%s），用默认值", exc)
     for key, env in (
+        ("backend", "DSH_BACKEND"),
         ("provider", "DSH_PROVIDER"),
         ("model", "DSH_MODEL"),
         ("base_url", "DSH_BASE_URL"),
@@ -176,6 +221,10 @@ def load_config() -> dict[str, Any]:
         value = os.getenv(env, "").strip()
         if value:
             cfg[key] = value
+    if os.getenv("COMPANION_TEST_HOME"):
+        cfg.update(native_home=os.environ["COMPANION_TEST_HOME"], routing_enabled=False)
+    if cfg["backend"] not in ("dsh", "native"):
+        raise ValueError("DSH_BACKEND must be dsh or native")
     return cfg
 
 
@@ -191,6 +240,14 @@ def seed_path() -> Path:
 
 
 def memory_status() -> dict:
+    if _cfg.get("backend", "dsh") == "native":
+        from native_backend import load_history
+        try:
+            state = load_history(native_history_path())
+            return {"status": "restored" if state["turns"] else "fresh",
+                    "backend": "native", "turns": len(state["turns"])}
+        except (OSError, ValueError):
+            return {"status": "error", "message": "本地会话无法读取，已暂停对话"}
     if _memory_error:
         return {"status": "error", "message": _memory_error}
     if not _active_session_id:
@@ -212,6 +269,14 @@ def require_memory_ready() -> dict:
 
 
 def current_session_id() -> str:
+    if _cfg.get("backend", "dsh") == "native":
+        if not native_history_path().exists():
+            return ""
+        from native_backend import load_history
+        try:
+            return load_history(native_history_path())["session_id"]
+        except (OSError, ValueError):
+            return ""
     return _active_session_id or str(_read_session_state().get("session_id") or "")
 
 
@@ -438,10 +503,12 @@ def persona_for_output_mode(persona: str, mode: str) -> str:
     if mode == "voice-only":
         policy = (
             "【当前通道：纯语音，硬性规则】\n"
-            "可以把意思完整讲完，通常说四到八句、约一百二十到四百八十个中文字符；"
-            "内容简单时可以更短，用户要求详细时可以适当更长。"
+            "先直接回答当前问题，默认一到三句；简单确认只需一句。"
+            "首句尽量用八到十六个中文字给出有实质内容的完整结论，再补充细节；"
+            "不要用空泛的‘好的，我来回答’充当首句，也不要为了缩短而省掉关键否定或条件。"
+            "用户要求详细解释时可以完整展开，不设九十六字硬上限。"
             "每句话都用句号、问号、感叹号或分号自然收尾，方便逐句合成和连续播放。"
-            "不要因为旧的人格篇幅建议把回答压成两三句，也不要为了凑长度重复。"
+            "不要为了凑长度重复，不主动展开无关背景。"
         )
     else:
         policy = (
@@ -579,15 +646,18 @@ def _sse_chunks(text: str, model: str) -> Iterator[str]:
 @app.get("/health")
 def health() -> dict:
     return {
+        "backend": _cfg.get("backend", "dsh"),
+        "routing": routing_status(),
+        "semantic_index": _index_error or "ready",
         "ok": memory_status().get("status") != "error",
         "memory": memory_status(),
-        "started": _harness is not None,
-        "provider": _cfg.get("provider"),
-        "model": _harness_key[3] if _harness_key else _cfg.get("model"),
+        "started": _cfg.get("backend", "dsh") == "native" or _harness is not None,
+        "provider": "openai-compatible" if _cfg.get("backend") == "native" else _cfg.get("provider"),
+        "model": (_native_model or None) if _cfg.get("backend") == "native" else (_harness_key[3] if _harness_key else _cfg.get("model")),
         "session_id": current_session_id(),
         # key 平时由整合包设置面板随请求带过来，这里只报告当前是否已经握到一个
-        "has_api_key": bool((_harness_key[2] if _harness_key else "") or _cfg.get("api_key")),
-        "key_source": "设置面板" if (_harness_key and _harness_key[2] and _harness_key[2] != _cfg.get("api_key")) else ("config.json" if _cfg.get("api_key") else "未配置"),
+        "has_api_key": None if _cfg.get("backend") == "native" else bool((_harness_key[2] if _harness_key else "") or _cfg.get("api_key")),
+        "key_source": "由界面随请求提供" if _cfg.get("backend") == "native" else ("设置面板" if (_harness_key and _harness_key[2] and _harness_key[2] != _cfg.get("api_key")) else ("config.json" if _cfg.get("api_key") else "未配置")),
     }
 
 
@@ -613,6 +683,16 @@ def reset() -> dict:
         if not _index_lock.acquire(blocking=False):
             raise HTTPException(409, "正在整理记忆，请稍后重置。")
         try:
+            if _cfg.get("backend", "dsh") == "native":
+                # Reset the native lineage; never modify DSH's checkpoint files.
+                from native_backend import load_history
+                path = native_history_path()
+                state = load_history(path)
+                if path.exists():
+                    write_json(path.with_name(f"archive-{uuid.uuid4().hex}.json"), state)
+                long_term_store().clear()
+                write_json(path, {"session_id": "native-" + uuid.uuid4().hex, "turns": []})
+                return {"ok": True, "session_id": ""}
             close_harness()
             write_json(SESSION_PATH, {"history": [], "reset": True})
             write_json(seed_path(), {"status": "pending", "candidates": []})
@@ -625,6 +705,140 @@ def reset() -> dict:
             _index_lock.release()
     finally:
         _run_lock.release()
+
+
+class ProviderProbeRequest(BaseModel):
+    model: str
+
+
+def routing_paths():
+    return (HERE.parent / "config/dot.local.json", Path(_cfg.get("routing_home") or HERE / "routing-tasks"))
+
+
+def routing_status():
+    from routing import status
+    result = status(*routing_paths())
+    result["enabled"] = bool(_cfg.get("routing_enabled"))
+    result["effectiveMode"] = result["mode"] if result["enabled"] else "off"
+    return result
+
+
+def routing_mode_state():
+    from routing import mode_settings
+    result = mode_settings(routing_paths()[0])
+    result["enabled"] = bool(_cfg.get("routing_enabled"))
+    result["effectiveMode"] = result["mode"] if result["enabled"] else "off"
+    return result
+
+
+@app.get("/routing/settings")
+def get_routing_settings():
+    return routing_mode_state()
+
+
+@app.put("/routing/settings")
+def put_routing_settings(data: dict):
+    from routing import set_mode
+    if set(data) != {"mode"} or data["mode"] not in ("off", "force"):
+        raise HTTPException(422, "仅支持 mode=off 或 mode=force，智能路由接口暂未启用")
+    if data["mode"] == "force" and not _cfg.get("routing_enabled"):
+        raise HTTPException(409, "源码启动器未启用转发通道")
+    config_path, task_dir = routing_paths()
+    try:
+        result = set_mode(data["mode"], config_path=config_path, task_dir=task_dir)
+    except (OSError, ValueError):
+        raise HTTPException(503, "无法保存转发开关，请检查配置与任务目录") from None
+    sync_dot_memory()
+    return {**result, **routing_mode_state()}
+
+
+@app.post("/dot/browser/{action}")
+def dot_browser_action(action: str, data: dict, request: Request):
+    from routing import browser_action
+    auth = request.headers.get("authorization", "")
+    token = auth[7:] if auth.startswith("Bearer ") else ""
+    config_path, task_dir = routing_paths()
+    try:
+        result = browser_action(action, data, token, config_path=config_path, task_dir=task_dir,
+                                allow_sending=bool(_cfg.get("routing_enabled")))
+        if action in ('ack', 'result'):
+            sync_dot_memory()
+        return result
+    except PermissionError:
+        raise HTTPException(401, "Browser bridge authentication failed")
+    except (OSError, ValueError):
+        raise HTTPException(400, "Browser bridge configuration or task invalid")
+
+
+@app.get("/dot/events")
+def dot_reply_events(after: str = ""):
+    from routing import reply_events
+    if after and not re.fullmatch(r"[0-9]{1,24}", after):
+        raise HTTPException(400, "Invalid reply cursor")
+    return reply_events(routing_paths()[1], after)
+
+
+@app.get("/dot/events/{identifier}")
+@app.post("/dot/events/{identifier}/claim")
+def dot_reply_event(identifier: str, request: Request):
+    from routing import reply_event
+    try:
+        return reply_event(routing_paths()[1], identifier, claim=request.method == "POST")
+    except (OSError, ValueError):
+        raise HTTPException(404, "Reply event not found")
+
+
+@app.post('/dot/events/{identifier}/compose')
+def dot_reply_composition(identifier: str):
+    from delegation_output import compose_event
+    try:
+        result = compose_event(routing_paths()[1], identifier)
+    except (OSError, ValueError, KeyError):
+        raise HTTPException(404, 'Unknown or invalid Dot result') from None
+    sync_dot_memory()
+    return result
+
+
+@app.post("/dot/events/{identifier}/reply")
+def dot_reply_followup(identifier: str, data: dict):
+    from routing import reply_event, delegate
+    text = data.get("text")
+    if not isinstance(text, str) or not 0 < len(text.strip()) <= 4000:
+        raise HTTPException(400, "请输入 1–4000 字的任务补充")
+    if routing_mode_state()["effectiveMode"] != "force":
+        raise HTTPException(409, "转发已关闭，请先开启强制转发给 Dot")
+    config_path, task_dir = routing_paths()
+    try:
+        event = reply_event(task_dir, identifier)
+    except (OSError, ValueError):
+        raise HTTPException(404, "Reply event not found")
+    prompt = (f"继续 AI-Assistant 任务 {event['taskId']}。\n你此前的回复：{event['text']}\n"
+              f"用户本次补充：{text.strip()}")
+    try:
+        task = delegate(prompt, "用户明确回复 Dot 任务", config_path=config_path, task_dir=task_dir, parent_id=event['taskId'])
+    except PermissionError:
+        raise HTTPException(409, "转发开关已关闭，本条补充没有发送") from None
+    synced = sync_dot_memory()
+    notice = delegation_notice(task)
+    return {"id": task["id"], "status": task["status"], "reply": notice['text'], 'memorySynced': synced}
+
+
+@app.post("/provider/test")
+def test_provider(req: ProviderProbeRequest, request: Request):
+    """One paid, text-only upstream request; no memory, affinity, or tool execution."""
+    from text_provider import generate
+    auth = request.headers.get("authorization", "")
+    key = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+    started = time.monotonic()
+    reply = generate(
+        base_url=request.headers.get("x-upstream-base-url", ""),
+        api_key=key, model=req.model,
+        auth_mode=request.headers.get("x-upstream-auth-mode", "api_key"),
+        messages=[{"role": "user", "content": "这是文字接口连通性测试，请只回复 OK，不要解释。"}],
+        timeout=90,
+    )
+    return {"ok": True, "protocol": "chat-completions", "model": req.model,
+            "elapsedMs": round((time.monotonic() - started) * 1000), "reply": reply[:160]}
 
 
 @app.post("/v1/chat/completions")
@@ -644,6 +858,36 @@ def chat_completions(req: ChatRequest, request: Request):
     output_mode = request.headers.get("x-companion-output-mode", "digital-human").strip().lower()
     output_mode = "voice-only" if output_mode == "voice-only" else "digital-human"
     persona = persona_for_output_mode(persona, output_mode)
+
+    if _cfg.get("routing_enabled"):
+        from routing import decide, delegate
+        model = req.model or _cfg.get("model", "")
+        # Server-side manual switch; no word matching or model classification.
+        decision = decide(prompt, mode=routing_mode_state()["effectiveMode"])
+        if decision["route"] == "dot":
+            if not prompt.strip():
+                raise HTTPException(400, "请输入要转交的内容")
+            config_path, task_dir = routing_paths()
+            try:
+                task = delegate(prompt, decision["reason"], config_path=config_path, task_dir=task_dir)
+            except PermissionError:
+                raise HTTPException(409, "转发开关已关闭，本条消息没有发送，请重试本地对话") from None
+            synced = sync_dot_memory()
+            notice = delegation_notice(task)
+            text = spoken_text_for_mode(notice['text'], output_mode)
+            if req.stream:
+                return StreamingResponse(_sse_chunks(text, model), media_type="text/event-stream")
+            result = _completion_payload(text, model)
+            result["routing"] = {"route": "dot", "taskId": task["id"], "status": task["status"],
+                                 'memorySynced': synced, 'leadInSource': notice['leadInSource']}
+            return result
+        from reply_policy import LOCAL_ONLY_CAPABILITY_POLICY
+        persona += LOCAL_ONLY_CAPABILITY_POLICY
+
+    if _cfg.get("backend", "dsh") == "native":
+        return native_chat_completion(req, request, persona, prompt, upstream, api_key, output_mode)
+    if request.headers.get("x-upstream-auth-mode") == "none" and not api_key:
+        api_key = "local-no-auth"
 
     if not _run_lock.acquire(blocking=False):
         raise HTTPException(409, "上一轮对话正在处理中，请稍后再试。")
@@ -703,6 +947,67 @@ def chat_completions(req: ChatRequest, request: Request):
     return _completion_payload(text, model_name)
 
 
+def native_chat_completion(req, request, persona, prompt, upstream, api_key, output_mode):
+    global _native_model
+    from native_backend import complete
+    from reply_policy import native_runtime_facts
+    runtime_facts = native_runtime_facts(output_mode=output_mode, routing_enabled=bool(_cfg.get('routing_enabled')))
+    if not _run_lock.acquire(blocking=False):
+        raise HTTPException(409, "上一轮对话正在处理中，请稍后再试。")
+    model = req.model or _cfg.get("model", "")
+    auth_mode = request.headers.get("x-upstream-auth-mode", "api_key")
+    started = time.perf_counter()
+    stream_owns_lock = False
+    try:
+        store = long_term_store()
+        sync_dot_memory()
+        recalled = store.context(prompt)
+        memory_ms = (time.perf_counter()-started)*1000
+        if req.stream and output_mode == 'voice-only':
+            from native_stream import response
+            def completed(session_id,answer):
+                global _native_model
+                _native_model=model
+                try: store.record(session_id,prompt,answer)
+                except Exception: logger.warning('Stream completed; semantic memory indexing will retry')
+                if store.embeddings.model_path.is_dir():
+                    _memory_jobs.submit(update_memory_index,None)
+            stream_owns_lock=True
+            stream_response=response(lock=_run_lock,path=native_history_path(),persona=persona,prompt=prompt,
+                background=req.companion_context,recalled=recalled,on_completed=completed,trusted_context=runtime_facts,
+                options={'base_url':upstream or _cfg.get('base_url',''),
+                         'api_key':api_key or _cfg.get('api_key',''),'model':model,'messages':[],
+                         'auth_mode':auth_mode,'timeout':float(_cfg.get('request_timeout_seconds',180)),
+                         'temperature':req.temperature,'max_tokens':req.max_tokens})
+            return stream_response
+        session_id, text = complete(
+            path=native_history_path(), base_url=upstream or _cfg.get("base_url", ""),
+            api_key=api_key or _cfg.get("api_key", ""), model=model,
+            persona=persona, prompt=prompt, background=req.companion_context,
+            recalled=recalled, trusted_context=runtime_facts, auth_mode=auth_mode,
+            timeout=float(_cfg.get("request_timeout_seconds", 180)),
+            temperature=req.temperature, max_tokens=req.max_tokens,
+            transform=lambda value: spoken_text_for_mode(value, output_mode),
+        )
+        _native_model = model
+        logger.info('speech_timing stage=native_reply memory_ms=%.0f model_ms=%.0f chars=%d stream_buffered=%s',
+                    memory_ms, (time.perf_counter()-started)*1000-memory_ms, len(text), req.stream)
+        try:
+            store.record(session_id, prompt, text)
+        except Exception:
+            logger.warning("事实库索引写入失败；原始 native 对话已保存")
+        # Model-free core deployment does not require embedding inference.
+        if store.embeddings.model_path.is_dir():
+            _memory_jobs.submit(update_memory_index, None)
+    finally:
+        if not stream_owns_lock:
+            # Stream response owns the lock until completion or disconnect.
+            _run_lock.release()
+    if req.stream:
+        return StreamingResponse(_sse_chunks(text, model), media_type="text/event-stream")
+    return _completion_payload(text, model)
+
+
 def main() -> None:
     global _cfg
     import argparse
@@ -713,9 +1018,11 @@ def main() -> None:
     args = parser.parse_args()
 
     _cfg = load_config()
-    if not _cfg.get("api_key"):
+    if _cfg.get("backend") == "native":
+        logger.info("native backend: upstream model and credentials are supplied by the UI per request")
+    elif not _cfg.get("api_key"):
         logger.warning("还没有配置 API Key。在 %s 里填 api_key，或设环境变量 DSH_API_KEY。", CONFIG_PATH)
-    logger.info("provider=%s model=%s dsh_home=%s", _cfg["provider"], _cfg["model"], _cfg["dsh_home"])
+    logger.info("backend=%s memory_home=%s", _cfg["backend"], backend_home())
 
     import uvicorn
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

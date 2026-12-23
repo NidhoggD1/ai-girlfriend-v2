@@ -6,6 +6,7 @@
 <title>AI GIRLFRIEND</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="routing-control.css" />
 </head>
 <body>
 <!-- 胶片颗粒：整层覆盖，给纯色暗场一点呼吸感 -->
@@ -20,6 +21,7 @@
     </span>
   </div>
   <div class="masthead-right">
+    <a href="http://127.0.0.1:7861/" target="_blank" rel="noopener" style="color:inherit">运行控制台 ↗</a>
     <span class="presence" id="presenceState" data-tone="listen">
       <i aria-hidden="true"></i><span>连接中</span>
     </span>
@@ -81,6 +83,21 @@
       <div class="log-list" id="historyList" aria-live="polite"></div>
     </div>
 
+    <section class="routing-control" data-routing-control aria-label="转发模式">
+      <label><input type="checkbox" data-routing-force disabled> 强制转发给 Dot</label>
+      <strong data-routing-status role="status">正在读取开关状态……</strong>
+      <p>关闭：所有新消息由当前模型回答。开启：所有文字和语音新消息直接交给 Dot，不判断内容；是否送达以任务回执为准。关闭会取消未发送队列，已发出或发送中的任务不能撤回。</p>
+      <p data-routing-detail role="status"></p>
+    </section>
+    <section id="dotReplyPanel" class="dot-replies" aria-label="Dot 任务回复">
+      <div class="dot-replies-head"><b>Dot 任务回复</b>
+        <label><input id="dotAutoSpeak" type="checkbox"> 自动播报</label>
+        <button id="dotStopSpeech" type="button" class="quiet-button">停止播报</button>
+      </div>
+      <p id="dotReplyHint" class="block-note" role="status">只接收匹配任务标识的回复，其他通知不播报。</p>
+      <div id="dotReplyList" aria-live="polite"></div>
+    </section>
+
     <form class="composer" id="composer">
       <div class="composer-line">
         <input id="messageInput" type="text" autocomplete="off" placeholder="说点什么……" />
@@ -133,11 +150,21 @@
 
     <!-- 角色影像 -->
     <section class="block">
+      <div class="block-head"><h3>数字人后端</h3><span class="block-meta" id="avatarBackendState">检查中</span></div>
+      <label class="field"><span>渲染方式（与语言模型独立）</span><select id="avatarBackendSelect"></select></label>
+      <p class="block-note" id="avatarBackendNote" role="status">读取后端状态……</p>
+      <button class="solid-button" id="applyAvatarBackend" type="button">应用后端</button>
+      <button class="quiet-button" id="previewAvatarBackend" type="button">生成项目示例预览（不改人物）</button>
+      <video id="avatarBackendPreview" controls playsinline hidden style="width:100%;max-height:320px"></video>
+      <p class="block-note">切换后端不会改语言模型、记忆、Dot 或音色。非实时模式等待完整视频；后端就绪并导入角色视频后，再点击顶部「数字人」开启。</p>
+    </section>
+    <section class="block">
       <div class="block-head">
         <h3>角色影像</h3>
         <span class="block-meta" id="avatarName">未设置</span>
       </div>
       <p class="block-note">对话时用它生成口型。建议五到十五秒、正脸、少遮挡、光线明亮。</p>
+      <button class="quiet-button" id="useProjectDemoAvatar" type="button">使用项目示例作为人物（更换当前选择）</button>
       <label class="drop" for="avatarInput">
         <input id="avatarInput" type="file" accept="video/mp4,video/quicktime,video/webm" hidden />
         <span class="drop-icon" aria-hidden="true">
@@ -231,7 +258,9 @@
       <div class="provider-add">
         <button class="dashed-button" id="addProvider" type="button">＋ 添加提供方</button>
         <button class="dashed-button" id="addCustomProvider" type="button">＋ 自定义提供方</button>
+        <button class="dashed-button" id="testLlmProvider" type="button">测试已启用的接口</button>
       </div>
+      <p class="block-note" id="providerTestStatus" role="status">测试会向已保存的提供方发送一次真实文字请求，按该服务计费；不写入聊天记忆。</p>
 
       <!-- 编辑表单：点「编辑」或「添加」时展开 -->
       <form class="provider-editor" id="providerEditor" hidden>
@@ -259,6 +288,10 @@
             placeholder="留空则保持不变" />
         </label>
         <label class="field">
+          <span><input id="llmAuthRequired" type="checkbox" checked /> 此服务需要 API Key</span>
+          <small>Ollama、LM Studio 等免密本地服务可取消勾选；Base URL 应包含 /v1。</small>
+        </label>
+        <label class="field">
           <span>模型</span>
           <select id="llmModelSelect"></select>
           <input id="llmModel" type="text" autocomplete="off" spellcheck="false"
@@ -279,6 +312,8 @@
       <p class="block-note">从你明确说过的话里整理，也可以亲自修改。删除仅移出长期记忆库，原聊天记录仍保留。</p>
       <p class="block-note" id="memorySummary" role="status">正在读取</p>
       <div id="memoryFacts"></div>
+      <h4>Dot 委托记录（独立于个人事实）</h4>
+      <div id="memoryDelegations"></div>
       <form id="memoryForm">
         <label class="field"><span>记忆名称</span><input id="memoryKey" maxlength="80" required placeholder="例如：称呼" /></label>
         <label class="field"><span>内容</span><input id="memoryValue" maxlength="500" required placeholder="你希望她记住的事" /></label>
@@ -301,7 +336,10 @@
         <li><span id="llmServiceLabel">语言模型</span><b data-service-text="llm">检查中</b></li>
         <li><span>语音</span><b data-service-text="realtime">检查中</b></li>
         <li><span id="avatarDriverServiceLabel">口型</span><b data-service-text="avatar_driver">检查中</b></li>
+        <li><span>Dot 转交</span><b id="dotRoutingStatus">检查中</b></li>
       </ul>
+      <p class="block-note">当前仅由对话区的“强制转发给 Dot”开关决定转交。关闭时不会因提到 Dot 而转发；智能路由暂未启用，本项目不直接操作电脑。</p>
+      <p class="block-note" id="dotTaskStatus" role="status"></p>
     </section>
 
   </div>
@@ -323,6 +361,9 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script src="app.js"></script>
+<script src="reply-output.js"></script>
+<script src="routing-control.js"></script>
+<script src="dot-replies.js"></script>
 <script src="memory-panel.js"></script>
 </body>
 </html>

@@ -7,11 +7,15 @@
 ![Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-2563eb?logo=windows)
 ![Python](https://img.shields.io/badge/Python-3.11-3776ab?logo=python&logoColor=white)
 ![WSL2](https://img.shields.io/badge/WSL2-数字人可选-d97706)
-![Tests](https://img.shields.io/badge/tests-18%20passed-22c55e)
+[![Source core](https://github.com/NidhoggD1/ai-girlfriend-v2/actions/workflows/source-core.yml/badge.svg)](https://github.com/NidhoggD1/ai-girlfriend-v2/actions/workflows/source-core.yml)
 
 ![AI Girlfriend V2 demo](docs/assets/demo.gif)
 
 </div>
+
+**从 GitHub 源码开始**：安装 uv 后，在项目根目录运行 `uv sync --locked` 和 `uv run --locked python run.py` 即可打开文字界面。首次对话前请配置语言模型。语音环境就绪后，Windows 可通过 `Start.cmd` / `Stop.cmd` 启停，控制台为 http://127.0.0.1:7861/ 。
+
+[源码部署与角色包导入](docs/SOURCE_QUICKSTART.md) · [尚未发布的实验功能](docs/EXPERIMENTS.md) · [Windows 整合包安装](docs/INSTALL.md)
 
 普通语音助手经常只记得当前窗口，重启以后就像第一次见面。这个项目把语音识别、LLM、声音克隆、长期记忆和数字人口型串成一套 Windows 桌面体验，并把“她记得什么”开放给用户查看、修改和移出。
 
@@ -42,13 +46,13 @@ flowchart LR
     AUDIO -->|数字人关闭| SPEAKER[直接播放]
 ```
 
-所有本机服务只监听 `127.0.0.1`。语言模型使用你自己配置的外部 API；语音识别、声音克隆、记忆索引和数字人口型在本机运行。
+项目服务默认只监听 `127.0.0.1`。源码版可使用外部 API 或本地兼容模型服务；语音识别、声音克隆、记忆索引和数字人口型在本机运行。可选的 Dot 转发默认关闭。
 
-## 最快开始
+## Windows 整合包快速开始
 
 > GitHub 仓库只保存源码、脚本和文档。约 15.6 GB 的 Python runtime、模型与 WSL rootfs 不进入 Git 历史；使用 Windows 整合包时，请确认这些目录已经随包提供。
 
-> **源码仓库本身不是完整一键包。** 四套模型可以按文档分别下载，但固定 Python、FFmpeg、依赖层和 DSH 运行组件仍须来自同版本整合包。下面的“双击开始”流程只适用于文件齐全的 Windows 整合包。
+> **源码仓库本身不是完整一键包。** 下面的“双击开始”流程只适用于文件齐全的 Windows 整合包。没有整合包时，可按[源码部署说明](docs/SOURCE_QUICKSTART.md)使用独立的 native 记忆后端。
 
 ### 先体验纯语音
 
@@ -119,13 +123,13 @@ AI-Girlfriend-V2/
 
 ## 验证
 
-```powershell
-$env:PYTHONPATH = "app/.venv/Lib/site-packages;app/speech-to-speech/src"
-runtime/python311/python.exe -m unittest discover `
-  -s app/dsh-bridge/tests -p "test_*.py" -v
+```sh
+uv sync --locked
+uv run --locked python run.py --check
+uv run --locked python -m unittest discover -s app/dsh-bridge/tests -p "test_*.py"
 ```
 
-当前共 18 项单元测试，覆盖检查点原子写入与回退规则、首轮输入对齐、长期事实增改删查、检索抑制和两种输出模式。`app/dsh-bridge/tests/verify_*.py` 是需要本地模型、DSH 运行时和外部 API 的可选集成验证，不包含在上面的命令中。
+核心测试覆盖记忆、流式回复、打断、任务转发与进程管理。[自动化检查](.github/workflows/source-core.yml)还用 Node.js 模拟前端交互。真实模型推理、麦克风、扬声器与数字人画质需单独验收。
 
 ## 隐私与发布边界
 

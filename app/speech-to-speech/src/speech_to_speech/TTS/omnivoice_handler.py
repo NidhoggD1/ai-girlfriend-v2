@@ -18,6 +18,7 @@ import io
 import logging
 import re
 import wave
+from time import perf_counter
 from threading import Event
 from typing import Any, Iterator, Optional
 
@@ -145,16 +146,25 @@ class OmniVoiceTTSHandler(BaseHandler[TTSIn, TTSOut]):
         if not text:
             return
 
+        scope = getattr(self, 'cancel_scope', None)
+        generation = getattr(tts_input, 'cancel_generation', None)
+        def cancelled():
+            return self.stop_event.is_set() or (scope is not None and generation is not None and scope.is_stale(generation))
+
         for segment in self._segments(text):
-            if self.stop_event.is_set():
+            if cancelled():
                 return
             try:
+                started = perf_counter()
                 pcm = self._synthesize(segment)
+                logger.info('speech_timing stage=tts turn=%s rev=%s elapsed_ms=%.0f chars=%d audio_ms=%.0f',
+                            getattr(tts_input, 'turn_id', None), getattr(tts_input, 'turn_revision', None), (perf_counter()-started)*1000,
+                            len(segment), len(pcm)/16)
             except Exception as exc:  # noqa: BLE001
                 logger.error("OmniVoice 合成失败（%s）：%s", segment[:20], exc)
                 continue
             for start in range(0, len(pcm), self.blocksize):
-                if self.stop_event.is_set():
+                if cancelled():
                     return
                 chunk = pcm[start : start + self.blocksize]
                 if chunk.size:

@@ -70,7 +70,7 @@ class LongTermTests(unittest.TestCase):
         self.store.record('s', '测试', '好的')
         self.store.save_fact('姓名', '测试', manual=True)
         self.store.clear()
-        self.assertEqual(self.store.stats(), {'facts': 0, 'total': 0, 'indexed': 0})
+        self.assertEqual(self.store.stats(), {'facts': 0, 'total': 0, 'indexed': 0, 'delegations': 0})
 
     def test_memory_http_crud(self):
         from fastapi.testclient import TestClient

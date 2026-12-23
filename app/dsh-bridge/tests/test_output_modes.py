@@ -18,7 +18,9 @@ class OutputModeTests(unittest.TestCase):
         digital = server.persona_for_output_mode(original, 'digital-human')
         self.assertNotIn('每次回复不超过 96 个字', voice)
         self.assertNotIn(server._VOICE_BRIEF_RULE, voice)
-        self.assertIn('一百二十到四百八十', voice)
+        self.assertIn('默认一到三句', voice)
+        self.assertIn('首句尽量用八到十六', voice)
+        self.assertIn('要求详细解释', voice)
         self.assertIn('最多九十六', digital)
         self.assertIn('【输出格式】', digital)
 

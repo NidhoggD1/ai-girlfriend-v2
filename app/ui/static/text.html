@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>源码部署 · 文字联调</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.6 system-ui,sans-serif; background: #11161d; color: #edf1f7; }
+  body { max-width: 800px; margin: 36px auto; padding: 0 20px; }
+  a { color: #9bbef7; } h1 { font-size: 24px; }
+  #messages { min-height: 240px; } article { background: #1c2430; padding: 16px; margin: 16px 0; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  article.user { border-left: 3px solid #9bbef7; }
+  textarea { box-sizing: border-box; width: 100%; min-height: 90px; padding: 12px; background: #1c2430; color: inherit; border: 1px solid #53647b; border-radius: 8px; font: inherit; }
+  button { padding: 10px 24px; border-radius: 8px; border: 0; margin-top: 12px; cursor: pointer; }
+  #status { color: #b9c6d9; } button:disabled { opacity: .5; }
+  .dot-replies { border-top: 1px solid #53647b; margin-top: 28px; padding-top: 16px; }
+  .dot-replies-head { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+  .dot-replies-head button { margin: 0; }
+  .dot-reply-card { white-space: normal; }
+  .dot-reply-card p { white-space: pre-wrap; }
+  .dot-reply-card input { box-sizing: border-box; width: 100%; padding: 10px; background: #11161d; color: inherit; border: 1px solid #53647b; border-radius: 8px; }
+  .dot-reply-card small { color: #b9c6d9; }
+</style>
+<h1>源码部署 · 文字联调</h1>
+<p><a href="/" target="_blank" rel="noopener">打开主界面设置模型与人设</a> · 无需语音模型、CUDA 或 WSL</p>
+<p id="status" role="status">请先在主界面设置中配置模型。免密本地服务可取消“需要 API Key”。</p>
+<link rel="stylesheet" href="/routing-control.css">
+<section class="routing-control" data-routing-control aria-label="转发模式">
+  <label><input type="checkbox" data-routing-force disabled> 强制转发给 Dot</label>
+  <strong data-routing-status role="status">正在读取开关状态……</strong>
+  <p>关闭：当前模型回答。开启：每条文字和语音新消息直接交给 Dot；是否送达以任务回执为准。关闭会取消未发送队列，已发出或发送中的任务不能撤回。</p>
+  <p data-routing-detail role="status"></p>
+</section>
+<div id="messages" aria-live="polite"></div>
+<form id="chat"><label for="prompt">本轮消息</label><textarea id="prompt" required maxlength="16000"></textarea><button id="send">发送</button></form>
+<p>native 模式自动保存完整会话，向模型发送最近有限窗口及相关事实；本页刷新后不回显旧记录，但后端仍会恢复上下文。</p>
+<section id="dotReplyPanel" class="dot-replies" aria-label="Dot 任务回复">
+  <div class="dot-replies-head"><b>Dot 任务回复</b>
+    <label><input id="dotAutoSpeak" type="checkbox"> 自动播报</label>
+    <button id="dotStopSpeech" type="button">停止播报</button>
+  </div>
+  <p id="dotReplyHint" role="status">只接收匹配任务标识的回复，其他通知不播报。语音需启动本地语音服务；文字回传不依赖语音。</p>
+  <div id="dotReplyList" aria-live="polite"></div>
+</section>
+<script>
+  const form = document.querySelector('#chat'), input = document.querySelector('#prompt');
+  const status = document.querySelector('#status'), send = document.querySelector('#send');
+  globalThis.assistantDotIsIdle = () => !send.disabled;
+  function append(role, text) {
+    const item = document.createElement('article'); item.className = role;
+    item.textContent = `${role === 'user' ? '你' : '助手'}\n${text}`;
+    document.querySelector('#messages').append(item);
+  }
+  form.addEventListener('submit', async event => {
+    event.preventDefault(); const text = input.value.trim(); if (!text) return;
+    if (send.disabled) return;
+    globalThis.dispatchEvent(new Event('assistant:user-input'));
+    send.disabled = true; status.textContent = '正在处理消息…';
+    try {
+      const configResponse = await fetch('/api/config');
+      if (!configResponse.ok) throw new Error('无法读取角色配置');
+      const config = await configResponse.json();
+      const response = await fetch('/api/llm/v1/chat/completions', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({messages: [{role: 'system', content: config.systemPrompt}, {role: 'user', content: text}], stream: false})
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
+      append('user', text); append('assistant', result.choices[0].message.content);
+      input.value = ''; status.textContent = result.routing?.route === 'dot' ? '已提交 Dot 转交通道，请查看送达状态；不代表执行完成。' : '本地回复完成，后端已保存会话。';
+      if (config.services?.tts && globalThis.assistantReplyOutput) {
+        try {
+          const output = await fetch('/api/output/presentation', {method: 'POST',
+            headers: {'Content-Type': 'application/json'}, body: JSON.stringify({text: result.choices[0].message.content})});
+          if (!output.ok) throw Error('音频准备失败');
+          await globalThis.assistantReplyOutput.play(await output.json());
+        } catch (_) {status.textContent += ' 声音暂未播放，文字已保留。';}
+      }
+    } catch (error) { status.textContent = error.message; }
+    finally { send.disabled = false; input.focus(); }
+  });
+</script>
+<script src="/routing-control.js"></script>
+<script src="/reply-output.js"></script>
+<script src="/dot-replies.js"></script>
+</html>

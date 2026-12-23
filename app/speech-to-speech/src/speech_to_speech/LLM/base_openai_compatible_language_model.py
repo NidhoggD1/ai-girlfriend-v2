@@ -27,7 +27,7 @@ from speech_to_speech.LLM.chat import (
     make_user_message,
 )
 from speech_to_speech.LLM.compaction_prompt import CompactGenerateFn, build_compactor
-from speech_to_speech.LLM.sentence_tokenizer import sent_tokenize
+from speech_to_speech.LLM.sentence_tokenizer import take_ready_speech
 from speech_to_speech.LLM.text_prompt import build_text_system_prompt
 from speech_to_speech.LLM.utils import remove_unspeechable, resolve_auto_language
 from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
@@ -79,7 +79,11 @@ class Usage(BaseModel):
     output_tokens: int
 
 
-ProviderEvent = TextDelta | AssistantMessage | ToolCall | Usage
+class StreamTick(BaseModel):
+    """Transport heartbeat: cancellation checkpoint, never speech or token usage."""
+
+
+ProviderEvent = TextDelta | AssistantMessage | ToolCall | Usage | StreamTick
 
 
 class _Turn(BaseModel):
@@ -337,6 +341,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         cancelled = False
         printable_text = ""
         sentence_batch: list[str] = []
+        first_spoken_chunk = True
 
         def _flush(batch: list[str]) -> Iterator[LLMOut]:
             if not batch:
@@ -388,9 +393,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 new_text = remove_unspeechable(event.text)
                 state.clean_text += new_text
                 printable_text += new_text
-                sentences = sent_tokenize(printable_text)
-                if len(sentences) > 1:
-                    for s in sentences[:-1]:
+                ready, printable_text = take_ready_speech(printable_text,first=first_spoken_chunk)
+                if ready:
+                    for s in ready:
                         sentence_batch.append(s)
                         if len(sentence_batch) >= self.stream_batch_sentences:
                             if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
@@ -398,10 +403,10 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                                 cancelled = True
                                 break
                             yield from _flush(sentence_batch)
+                            first_spoken_chunk = False
                             sentence_batch = []
                     if cancelled:
                         break
-                    printable_text = sentences[-1]
 
         if not cancelled:
             if printable_text.strip():
@@ -569,9 +574,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
         optional_kwargs = self._build_optional_kwargs(req_tools, req_tool_choice)
 
-        # CancelScope.is_stale(gen) is checked when the stream iterator advances; a
-        # blocked read inside httpx cannot be aborted by cancel_scope.cancel() from
-        # the websocket router. Mitigations: request_timeout_s / ReadTimeout.
+        # The native bridge sends SDK-visible heartbeat frames while waiting for
+        # answer tokens; StreamTick lets this loop observe cancellation during prefill.
+        # Other backends still rely on request_timeout_s when blocked on a read.
         gen = self.cancel_scope.generation if self.cancel_scope else None
 
         turn = _Turn(

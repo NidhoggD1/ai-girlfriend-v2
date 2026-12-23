@@ -28,6 +28,16 @@ app/voices/.active
 *.tmp
 *.log
 .pytest_cache/
+.venv/
+.venv-tts/
+config.local.json
+app/config/dot.local.json
+app/config/routing.local.json
+app/config/speech-tuning.local.json
+app/config/reply-policy.local.json
+app/config/avatar.local.json
+app/dsh-bridge/routing-tasks/
+app/dsh-bridge/native-home/
 *.egg-info/
 
 # Large media and model formats must never enter Git history

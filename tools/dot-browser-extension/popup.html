@@ -1,0 +1,9 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Dot 文字桥接</title>
+<body style="font:14px system-ui;width:310px;padding:12px">
+<h3>Your dot 双向桥接 v0.3.1</h3>
+<p>仅回传带匹配任务 ID 和随机标识的 Dot 回复，其他通知不回传。不读取登录凭证；发送不代表完成。</p>
+<label>导入本机配对文件 <input id="pair" type="file" accept=".json"></label>
+<p><label><input id="enabled" type="checkbox">启用文字转交</label></p>
+<p>Chrome 和项目保持运行即可。有任务时自动打开或唤醒后台 Dot 网页，不切换前台标签页。登录失效时需手动登录。输入框有草稿时不发送；任务 10 分钟后过期。</p>
+<a href="https://chatgpt.com/dots/home" target="_blank" rel="noreferrer">打开 Your dot</a>
+<p id="state" role="status"></p><script src="popup.js"></script></body></html>

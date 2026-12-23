@@ -1,0 +1,28 @@
+name: Source core
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.11'
+      - run: uv sync --locked
+      - run: uv run --locked python run.py --check
+      - run: node tools/verify-ui-fallback.js
+      - run: node tools/verify-ui-interruption.js
+      - run: node tools/verify-ui-realtime-lifecycle.js
+      - run: node tools/verify-dot-extension.js
+      - run: node tools/verify-dot-background.js
+      - run: node tools/verify-dot-returns.js
+      - run: node tools/verify-routing-control.js
+      - run: node tools/verify-reply-output.js
+      - run: node tools/verify-avatar-selector.js
+      - run: node tools/verify-desktop-resources.js
+      - run: uv run --locked python -m unittest discover -s app/dsh-bridge/tests -p "test_*.py" -v

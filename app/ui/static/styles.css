@@ -903,3 +903,14 @@ textarea:focus { border-color: var(--ember); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+.dot-replies { margin: 14px 0; padding: 12px 0; border-top: 1px solid #71644755; }
+.dot-replies-head { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; font: 12px system-ui; }
+.dot-replies-head label { margin-left: auto; }
+#dotReplyList { max-height: 240px; overflow-y: auto; }
+.dot-reply-card { padding: 10px 0; border-top: 1px solid #71644733; }
+.dot-reply-card small { color: #b7a985; font: 11px system-ui; }
+.dot-reply-card p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; font-size: 15px; line-height: 1.6; }
+.dot-reply-card button { font-size: 12px; }
+.dot-reply-card form { display: flex; gap: 8px; margin-top: 8px; }
+.dot-reply-card input { flex: 1; min-width: 0; color: inherit; background: transparent; border: 1px solid #71644777; padding: 6px; }

@@ -18,7 +18,18 @@
     try {
       const result = await request('');
       summary.textContent = `${result.stats.facts} 条事实 · ${result.stats.indexed}/${result.stats.total} 段历史可检索` +
+        ` · ${result.stats.delegations || 0} 条 Dot 委托` +
         (result.message ? ` · ${result.message}` : '');
+      const labels = {queued: '排队未送达', sent_to_dot: '已确认送达', browser_sending: '发送中',
+        dot_completed: 'Dot 已返回', dot_needs_input: '等待补充', dot_progress: '处理中',
+        dot_failed: 'Dot 报告失败', cancelled: '未发送已取消', expired: '未发送已过期', delivery_unknown: '送达未知'};
+      get('memoryDelegations')?.replaceChildren(...(result.delegations || []).map(task => {
+        const row = document.createElement('div'); row.className = 'memory-fact';
+        row.append(line(`${labels[task.status] || task.status} · ${task.task_id}`, 'memory-fact-meta'),
+          line(task.prompt.slice(0, 500), 'memory-fact-value'),
+          line('记录/第三方回复：' + task.reply.slice(0, 500), 'memory-fact-source'));
+        return row;
+      }));
       get('memoryFacts').replaceChildren(...result.facts.map((fact) => {
         const row = document.createElement('div');
         row.className = 'memory-fact';

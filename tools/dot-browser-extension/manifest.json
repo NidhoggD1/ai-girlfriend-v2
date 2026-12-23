@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "AI Assistant → Your dot",
+  "version": "0.3.1",
+  "minimum_chrome_version": "120",
+  "description": "Forward this project's queued text to your signed-in Your dot page. Does not read cookies or login tokens.",
+  "permissions": ["storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1:8790/*", "https://chatgpt.com/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_popup": "popup.html"},
+  "content_scripts": [{"matches": ["https://chatgpt.com/*"], "js": ["protocol.js", "content.js"], "run_at": "document_idle"}]
+}

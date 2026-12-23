@@ -6,6 +6,7 @@ import asyncio
 import array
 import base64
 import json
+import io
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ import shutil
 import socket
 import subprocess
 import time
+import threading
 import uuid
 import wave
 from contextlib import suppress
@@ -28,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 
 from ui.affinity import Affinity
+from avatar_runtime import AvatarRuntime,BACKENDS
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS_ROOT = ROOT.parent / "AI-Girlfriend-Models"
@@ -45,7 +48,7 @@ LLM_PROVIDER_FILE = DATA_ROOT / "llm-provider.json"
 AFFINITY_FILE = DATA_ROOT / "affinity.json"
 VOICES_ROOT = ROOT / "voices"
 OMNIVOICE_URL = os.getenv("OMNIVOICE_URL", "http://127.0.0.1:8791")
-affinity = Affinity(AFFINITY_FILE)
+affinity = Affinity(Path(os.environ["COMPANION_TEST_HOME"]) / "affinity.json" if os.getenv("COMPANION_TEST_HOME") else AFFINITY_FILE)
 CHARACTERS_CONFIG_FILE = ROOT / "config" / "characters.json"
 
 REALTIME_URL = os.getenv("CYBER_REALTIME_URL", "ws://127.0.0.1:8766/v1/realtime")
@@ -89,6 +92,8 @@ LIVEACT_PORT = int(os.getenv("CYBER_LIVEACT_PORT", "8390"))
 LIVEACT_TIMEOUT_SECONDS = int(os.getenv("CYBER_LIVEACT_TIMEOUT_SECONDS", "3600"))
 CHARACTER = os.getenv("CYBER_CHARACTER", "xiaoman")
 HEYGEM_ENABLED = os.getenv("CYBER_HEYGEM_ENABLED", "1") == "1"
+AVATAR_MANAGED = os.getenv('CYBER_AVATAR_MANAGED')=='1'
+avatar_runtime: AvatarRuntime | None = None
 # 图片驱动（云端 LiveAct）已移除：我们只做视频驱动
 LIVEACT_ENABLED = False
 DEFAULT_AVATAR_SOURCE = Path(
@@ -241,6 +246,7 @@ def public_llm_provider_config() -> dict[str, Any]:
                 "model": p.get("model", ""),
                 "custom": bool(p.get("custom")),
                 "hasApiKey": bool(p.get("api_key")),
+                "authRequired": p.get("auth_mode", "api_key") != "none",
             }
             for p in config["providers"]
         ],
@@ -254,6 +260,11 @@ def active_llm_provider() -> dict[str, Any] | None:
         if provider["id"] == config["active"]:
             return provider
     return None
+
+
+def provider_is_configured(provider: dict[str, Any] | None) -> bool:
+    return bool(provider and provider.get("base_url") and provider.get("model")
+                and (provider.get("auth_mode", "api_key") == "none" or provider.get("api_key")))
 
 
 def normalize_llm_base_url(value: Any) -> str:
@@ -320,13 +331,19 @@ def apply_provider_action(payload: dict[str, Any]) -> dict[str, Any]:
         provider["base_url"] = base_url
         provider["model"] = model
         provider["custom"] = bool(payload.get("custom", provider.get("custom", False)))
+        auth_required = payload.get("authRequired", provider.get("auth_mode", "api_key") != "none")
+        if not isinstance(auth_required, bool):
+            raise ValueError("authRequired 必须为布尔值。")
+        if urlsplit(base_url).hostname == "api.deepseek.com" and not auth_required:
+            raise ValueError("DeepSeek 官方接口需要 API Key，请勾选“此服务需要 API Key”。")
+        provider["auth_mode"] = "api_key" if auth_required else "none"
 
         api_key = payload.get("apiKey")
         if isinstance(api_key, str) and api_key.strip():
             if len(api_key) > 4096:
                 raise ValueError("API Key 不能超过 4096 个字符。")
             provider["api_key"] = api_key.strip()
-        if not provider["api_key"]:
+        if auth_required and not provider["api_key"]:
             raise ValueError("请先填写 API Key。")
 
         if payload.get("activate", True):
@@ -408,13 +425,15 @@ def llm_completion_target(provider: dict[str, Any]) -> tuple[str, dict[str, str]
     if not endpoint.endswith("/chat/completions"):
         endpoint += "/chat/completions"
     headers = {
-        "Authorization": f"Bearer {provider.get('api_key', '')}",
         "Content-Type": "application/json",
         "X-Upstream-Base-Url": provider.get("base_url", ""),
         "X-Upstream-Label": provider.get("label", ""),
+        "X-Upstream-Auth-Mode": provider.get("auth_mode", "api_key"),
         # 以服务端保存的开关为准，bridge 用它选择本轮回复篇幅。
         "X-Companion-Output-Mode": "digital-human" if lipsync_enabled() else "voice-only",
     }
+    if provider.get("auth_mode", "api_key") == "api_key" and provider.get("api_key"):
+        headers["Authorization"] = f"Bearer {provider['api_key']}"
     return endpoint, headers
 
 
@@ -950,15 +969,15 @@ async def stop_local_llm() -> None:
 
 
 async def apply_llm_provider_runtime(config: dict[str, Any]) -> None:
-    """本地 Qwen 那一档已移除：模型一律走外部厂商，经 DSH bridge 转发。
-
-    保留这个函数是为了兼容调用点；顺手确保本地 llama.cpp 不会残留占显存。
-    """
+    """经桥接连接 API 或独立本地服务；只清理本界面拥有的旧模型进程。"""
     async with llm_runtime_lock:
-        await stop_local_llm()
+        # A user-managed Ollama/LM Studio/llama.cpp server is not ours to stop.
+        if local_llm_process is not None or startup_local_llm_pid:
+            await stop_local_llm()
 
 
 async def heygem_ready() -> bool:
+    if AVATAR_MANAGED:return avatar_runtime is not None and avatar_runtime.is_ready()
     return HEYGEM_ENABLED and await tcp_ready("127.0.0.1", HEYGEM_PORT)
 
 
@@ -977,28 +996,33 @@ async def liveact_ready() -> bool:
 
 
 async def service_status() -> dict[str, Any]:
-    local_llm, realtime, heygem_active, liveact_active = await asyncio.gather(
+    local_llm, realtime, heygem_active, liveact_active, tts = await asyncio.gather(
         llm_ready(),
         tcp_ready("127.0.0.1", REALTIME_PORT),
         heygem_ready(),
         liveact_ready(),
+        tcp_ready("127.0.0.1", 8791),
     )
     provider = active_llm_provider()
     driver = current_avatar_driver()
-    llm = bool(provider and provider.get("base_url") and provider.get("api_key") and provider.get("model"))
+    llm = provider_is_configured(provider)
     memory = {"status": "error", "message": "记忆服务未连接"}
+    routing = {"enabled": False, "dot": "unavailable", "recentTasks": []}
     try:
         async with httpx.AsyncClient(timeout=2.0) as client:
             response = await client.get(DSH_BRIDGE_URL.rstrip("/").removesuffix("/v1") + "/health")
             response.raise_for_status()
             bridge = response.json()
             memory = bridge.get("memory", {"status": "pending", "message": "等待检查记忆"})
+            routing = bridge.get("routing", routing)
             llm = llm and bool(bridge.get("ok"))
     except (httpx.HTTPError, ValueError):
         llm = False
     return {
         "llm": llm,
+        "tts": tts,
         "memory": memory,
+        "routing": routing,
         "local_llm": local_llm,
         "llm_provider": (provider or {}).get("label", ""),
         "realtime": realtime,
@@ -1008,23 +1032,123 @@ async def service_status() -> dict[str, Any]:
         "liveact_active": liveact_active,
         "avatar_driver": driver,
         "avatar_driver_ready": liveact_active if driver == "image" else heygem_active,
+        "avatar_backend": avatar_backend_status(),
     }
 
 
 @app.on_event("startup")
 async def startup() -> None:
+    global avatar_runtime
     migrate_legacy_outputs()
     ensure_default_avatar()
+    if AVATAR_MANAGED:
+        avatar_runtime=AvatarRuntime(ROOT.parent)
+        threading.Thread(target=avatar_runtime.restore,name='avatar-restore',daemon=True).start()
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
     global local_llm_process
+    if avatar_runtime is not None:
+        await asyncio.to_thread(avatar_runtime.close)
 
     process = local_llm_process
     if process is not None:
         await asyncio.to_thread(terminate_process, process)
         local_llm_process = None
+
+
+@app.get('/health')
+async def ui_health():
+    # Startup must not wait for speech services the launcher starts after the UI.
+    return {'ok': True,**({'avatarRuntime':avatar_runtime.status()} if avatar_runtime else {})}
+
+
+def avatar_backend_status():
+    if avatar_runtime:return avatar_runtime.status()
+    return {'selected':'none','state':'unmanaged','ready':False,'owned':False,
+            'error':'请通过源码启动器重启项目以加载后端管理。',
+            'options':[dict(x,available=x['id']=='none') for x in BACKENDS]}
+
+
+@app.get('/api/avatar-backend')
+async def get_avatar_backend():return avatar_backend_status()
+
+
+def require_avatar_origin(request: Request):
+    host=urlsplit(str(request.base_url)).hostname
+    test_client=host=='testserver' and request.client and request.client.host=='testclient'
+    if host not in {'127.0.0.1','localhost','::1'} and not test_client:
+        raise HTTPException(403,'无效的本机Host。')
+    origin=request.headers.get('origin')
+    if origin and origin!=str(request.base_url).rstrip('/'):
+        raise HTTPException(403,'仅允许本机页面操作数字人后端。')
+
+
+@app.post('/api/avatar-preview')
+async def preview_avatar_backend(request: Request):
+    """Explicit technical preview; no LLM, Dot, memory or character selection write."""
+    require_avatar_origin(request)
+    if not avatar_runtime or not avatar_runtime.is_ready():raise HTTPException(409,'请先启动非实时数字人后端。')
+    if heygem_lock.locked():raise HTTPException(409,'数字人正在生成，请稍后预览。')
+    source=INPUT_ROOT/'technical-fixture/portrait.mp4'
+    if not source.is_file():raise HTTPException(409,'项目技术预览素材尚未准备。')
+    text='你好，这是非实时数字人后端的技术预览。'
+    try:
+        async with httpx.AsyncClient(timeout=120,trust_env=False) as client:
+            audio=await client.post(OMNIVOICE_URL+'/tts',json={'text':text})
+            audio.raise_for_status()
+        with wave.open(io.BytesIO(audio.content)) as w:
+            if (w.getnchannels(),w.getframerate(),w.getsampwidth())!=(1,16000,2) or w.getnframes()==0:
+                raise ValueError('Unexpected WAV format')
+    except (httpx.HTTPError,ValueError,wave.Error,EOFError):raise HTTPException(503,'预览语音生成失败。') from None
+    if not audio.headers.get('content-type','').startswith('audio/'):
+        raise HTTPException(503,'语音服务没有返回音频。')
+    path=OUTPUT_AUDIO_ROOT/('reply-'+uuid.uuid4().hex+'.wav');path.write_bytes(audio.content)
+    events=[]
+    async def notify(event):events.append(event)
+    await render_heygem_lipsync(path,text,notify,avatar_override=source)
+    done=next((e for e in events if e['type']=='lipsync.done'),None)
+    if not done:
+        error=next((e.get('message') for e in events if e['type']=='lipsync.error'),'没有生成预览视频。')
+        raise HTTPException(503,error)
+    return {'videoUrl':done['url'],'technicalFixture':True,'selectionChanged':False,
+            'note':'项目示例素材；不是已选定的正式人物。'}
+
+
+@app.post('/api/avatar-demo')
+async def select_demo_avatar(request: Request):
+    """Explicit opt-in only; preview never invokes this selection operation."""
+    require_avatar_origin(request)
+    if heygem_lock.locked():raise HTTPException(409,'请等待当前视频生成完成。')
+    source=INPUT_ROOT/'technical-fixture/portrait.mp4'
+    if not source.is_file():raise HTTPException(409,'项目示例素材尚未准备。')
+    target=INPUT_ROOT/'avatar-project-demo.mp4'
+    shutil.copyfile(source,target)
+    state=read_state();state.setdefault('avatars',{})['video']={
+        'filename':target.name,'original_name':'项目示例（技术素材）'}
+    state.update(avatar_driver='video',avatar=target.name,original_name='项目示例（技术素材）')
+    write_state(state)
+    return {'avatar':avatar_payload('video'),'technicalFixture':True,'selectionChanged':True}
+
+
+@app.put('/api/avatar-backend')
+async def set_avatar_backend(request: Request):
+    require_avatar_origin(request)
+    if not avatar_runtime:raise HTTPException(503,'数字人后端管理未加载，请重启项目。')
+    try:
+        data=await request.json()
+        if not isinstance(data,dict) or set(data)!={'backend'} or not isinstance(data['backend'],str):
+            raise ValueError('请求必须包含backend字符串。')
+        if heygem_lock.locked():raise HTTPException(409,'数字人正在生成，请待完成或打断后切换。')
+        async with heygem_lock:
+            result=await asyncio.to_thread(avatar_runtime.select,data['backend'])
+        # Selecting an engine does not silently start video playback. The top
+        # digital-human toggle remains a separate explicit user choice.
+        persist_lipsync_enabled(False)
+        return result
+    except (ValueError,json.JSONDecodeError) as exc:raise HTTPException(422,str(exc)) from exc
+    except (RuntimeError,OSError) as exc:raise HTTPException(503,str(exc)) from exc
 
 
 @app.get("/api/config")
@@ -1046,6 +1170,7 @@ async def get_config() -> dict[str, Any]:
             "enabled": lipsync_enabled(),   # 前端以这个为准，不看自己的 localStorage
             "options": [{"id": "video", "label": "视频驱动"}],
         },
+        "avatarBackend": avatar_backend_status(),
         "services": await service_status(),
         "audio": {
             "sampleRate": SAMPLE_RATE,
@@ -1144,14 +1269,14 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
         )
 
     provider = active_llm_provider()
-    if not provider or not provider.get("api_key"):
-        raise HTTPException(status_code=503, detail="还没有配置语言模型：到设置里填一个提供方的 API Key。")
+    if not provider_is_configured(provider):
+        raise HTTPException(status_code=503, detail="还没有配置语言模型：到设置里添加 API 厂商或本地模型服务。")
     prepared = prepare_llm_payload(payload, provider)
     target, headers = llm_completion_target(provider)
     timeout = httpx.Timeout(240.0, connect=15.0)
 
     if prepared.get("stream") is True:
-        client = httpx.AsyncClient(timeout=timeout)
+        client = httpx.AsyncClient(timeout=timeout, trust_env=False)
         try:
             upstream = await client.send(
                 client.build_request("POST", target, headers=headers, json=prepared),
@@ -1173,18 +1298,16 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
                 media_type=upstream.headers.get("content-type", "application/json"),
             )
 
-        affinity.record_turn()
-
+        from stream_protocol import CompletionObserver, ClosingProxyResponse
         async def stream_body():
-            try:
-                async for chunk in upstream.aiter_raw():
-                    yield chunk
-            finally:
-                await upstream.aclose()
-                await client.aclose()
+            observer=CompletionObserver()
+            async for chunk in upstream.aiter_raw():
+                if observer.feed(chunk): affinity.record_turn()
+                yield chunk
 
-        return StreamingResponse(
+        return ClosingProxyResponse(
             stream_body(),
+            upstream, client,
             status_code=upstream.status_code,
             media_type=upstream.headers.get("content-type", "text/event-stream"),
         )
@@ -1207,6 +1330,22 @@ async def proxy_llm_chat_completions(request: Request) -> Response:
     )
 
 
+@app.post("/api/llm-provider/test")
+async def test_saved_llm_provider() -> Response:
+    provider = active_llm_provider()
+    if not provider_is_configured(provider):
+        raise HTTPException(503, "请先保存并启用一个语言模型提供方。")
+    _, headers = llm_completion_target(provider)
+    url = DSH_BRIDGE_URL.rstrip("/").removesuffix("/v1") + "/provider/test"
+    try:
+        async with httpx.AsyncClient(timeout=100, trust_env=False) as client:
+            result = await client.post(url, headers=headers, json={"model": provider["model"]})
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "无法连接测试服务，请检查源码启动器和日志。") from exc
+    return Response(content=result.content, status_code=result.status_code,
+                    media_type="application/json")
+
+
 @app.api_route("/api/memory", methods=["GET"])
 @app.api_route("/api/memory/{memory_path:path}", methods=["GET", "POST", "DELETE"])
 async def memory_proxy(request: Request, memory_path: str = "") -> Response:
@@ -1227,6 +1366,182 @@ async def memory_proxy(request: Request, memory_path: str = "") -> Response:
 @app.get("/api/affinity")
 async def get_affinity() -> dict[str, Any]:
     return affinity.state()
+
+
+@app.api_route("/api/routing/settings", methods=["GET", "PUT"])
+async def routing_settings_proxy(request: Request):
+    url = DSH_BRIDGE_URL.rstrip("/").removesuffix("/v1") + "/routing/settings"
+    payload = None
+    if request.method == "PUT":
+        try:
+            payload = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(400, "无效的转发开关设置") from None
+    try:
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+            result = await client.request(request.method, url, json=payload)
+        return Response(result.content, status_code=result.status_code,
+                        media_type="application/json", headers={"Cache-Control": "no-store"})
+    except httpx.HTTPError:
+        raise HTTPException(503, "转发开关服务不可用，不能确认是否修改成功") from None
+
+
+async def dot_event_request(method: str, suffix: str = "", params=None, payload=None) -> httpx.Response:
+    url = DSH_BRIDGE_URL.rstrip("/").removesuffix("/v1") + "/dot/events" + suffix
+    try:
+        async with httpx.AsyncClient(timeout=15, trust_env=False) as client:
+            response = await client.request(method, url, params=params, json=payload)
+        if response.status_code >= 400:
+            raise HTTPException(response.status_code, "Dot 回复事件不可用")
+        return response
+    except httpx.HTTPError:
+        raise HTTPException(503, "Dot 回复服务暂不可用") from None
+
+
+@app.get("/api/dot/events")
+async def dot_event_feed(after: str = ""):
+    return (await dot_event_request("GET", params={"after": after})).json()
+
+
+@app.post("/api/dot/events/{identifier}/claim")
+async def dot_event_speech_claim(identifier: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise HTTPException(404, "未知 Dot 回复")
+    return (await dot_event_request("POST", "/" + identifier + "/claim")).json()
+
+
+@app.post("/api/dot/events/{identifier}/reply")
+async def dot_event_followup(identifier: str, data: dict):
+    if not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise HTTPException(404, "未知 Dot 回复")
+    return (await dot_event_request("POST", "/" + identifier + "/reply", payload=data)).json()
+
+
+_dot_tts_lock = asyncio.Lock()
+
+
+def reply_speech_segments(text: str) -> list[str]:
+    # Keep full display text; code/links are unsuitable for literal voice reading.
+    spoken = re.sub(r'```[\s\S]*?```', '代码请看文字。', text)
+    spoken = re.sub(r'https?://\S+', '链接请看文字', spoken).strip()
+    parts = []
+    while spoken:
+        cut = min(96, len(spoken))
+        if cut < len(spoken):
+            boundary = max((spoken.rfind(p, 0, cut) for p in '。！？；，.!?;\n'), default=-1)
+            if boundary >= cut // 2:
+                cut = boundary + 1
+        part, spoken = spoken[:cut].strip(), spoken[cut:].lstrip()
+        if part:
+            parts.append(part)
+    return parts
+
+
+async def dot_presentation(identifier: str):
+    if not re.fullmatch(r'[a-f0-9]{32}', identifier):
+        raise HTTPException(404, '未知 Dot 回复')
+    result = (await dot_event_request('POST', '/' + identifier + '/compose')).json()
+    return {**result, 'source': 'dot', 'segments': reply_speech_segments(result['text']),
+            'mediaUrl': f'/api/dot/events/{identifier}/media'}
+
+
+@app.post('/api/dot/events/{identifier}/presentation')
+async def dot_event_presentation(identifier: str):
+    return await dot_presentation(identifier)
+
+
+async def prepare_reply_media(text: str, *, allow_avatar: bool = True):
+    import io
+    async with _dot_tts_lock:
+        try:
+            async with httpx.AsyncClient(timeout=120, trust_env=False) as client:
+                response = await client.post(OMNIVOICE_URL.rstrip('/') + '/tts', json={'text': text})
+        except httpx.HTTPError:
+            raise HTTPException(503, '语音服务不可达，文字仍保留') from None
+        if not response.is_success:
+            raise HTTPException(503, '语音合成失败，文字仍保留')
+        try:
+            with wave.open(io.BytesIO(response.content), 'rb') as audio:
+                if audio.getnchannels() != 1 or audio.getsampwidth() != 2 or audio.getframerate() != SAMPLE_RATE:
+                    raise ValueError('Unexpected speech format')
+                pcm = audio.readframes(audio.getnframes())
+            if not pcm:
+                raise ValueError('Empty speech')
+        except (wave.Error, ValueError, EOFError):
+            raise HTTPException(502, '语音格式无效，文字仍保留') from None
+        audio_path = save_response_audio(pcm, uuid.uuid4().hex)
+    events = []
+    async def notify(event):
+        events.append(event)
+    requested = allow_avatar and lipsync_enabled()
+    if requested:
+        try:
+            await render_selected_lipsync(audio_path, text, notify, final=True)
+        except Exception:
+            events.append({'type': 'lipsync.error'})
+    video = next((e.get('url') for e in reversed(events) if e.get('type') == 'lipsync.done'), None)
+    return {'audioUrl': '/media/audio/' + audio_path.name, 'videoUrl': video,
+            'avatarStatus': 'ready' if video else ('unavailable' if requested else 'off')}
+
+
+@app.post('/api/dot/events/{identifier}/media')
+async def dot_event_media(identifier: str, data: dict):
+    presentation = await dot_presentation(identifier)
+    index = data.get('segment')
+    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(presentation['segments']):
+        raise HTTPException(400, '无效的回复分段')
+    return await prepare_reply_media(presentation['segments'][index], allow_avatar=data.get('avatar') is not False)
+
+
+@app.post('/api/output/presentation')
+async def local_output_presentation(data: dict):
+    text = data.get('text')
+    if not isinstance(text, str) or not 0 < len(text.strip()) <= 14000:
+        raise HTTPException(400, '回复文字需为 1–14000 字')
+    return {'source': 'local', 'text': text, 'segments': reply_speech_segments(text),
+            'mediaUrl': '/api/output/media'}
+
+
+@app.post('/api/output/media')
+async def local_output_media(data: dict):
+    text = data.get('text')
+    if not isinstance(text, str) or not 0 < len(text.strip()) <= 160:
+        raise HTTPException(400, '无效的回复分段')
+    return await prepare_reply_media(text, allow_avatar=data.get('avatar') is not False)
+
+
+@app.get('/media/audio/{filename}')
+async def reply_audio_media(filename: str):
+    if not re.fullmatch(r'reply-[a-f0-9]{32}\.wav', filename):
+        raise HTTPException(404, '未知音频')
+    path = OUTPUT_AUDIO_ROOT / filename
+    if not path.is_file():
+        raise HTTPException(404, '未知音频')
+    return FileResponse(path, media_type='audio/wav', headers={'Cache-Control': 'no-store'})
+
+
+@app.post("/api/dot/events/{identifier}/speech")
+async def dot_event_speech(identifier: str):
+    if not re.fullmatch(r"[a-f0-9]{32}", identifier):
+        raise HTTPException(404, "未知 Dot 回复")
+    event = (await dot_event_request("GET", "/" + identifier)).json()
+    prefixes = {"progress": "Dot 任务进度：", "needs_input": "Dot 需要你确认：",
+                "completed": "Dot 返回完成结果：", "failed": "Dot 报告任务失败："}
+    if event.get("status") not in prefixes or not isinstance(event.get("text"), str):
+        raise HTTPException(400, "无效 Dot 回复")
+    text = re.sub(r"https?://\S+", "链接请看文字", event["text"]).strip()
+    spoken = prefixes[event["status"]] + text[:500]
+    if len(text) > 500:
+        spoken += "。完整内容请查看文字。"
+    try:
+        async with _dot_tts_lock:
+            async with httpx.AsyncClient(timeout=120, trust_env=False) as client:
+                audio = await client.post(OMNIVOICE_URL.rstrip("/") + "/tts", json={"text": spoken})
+        if not audio.is_success or not audio.headers.get("content-type", "").startswith("audio/"):
+            raise HTTPException(503, "Dot 语音合成失败，文字结果已保留")
+        return Response(audio.content, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    except httpx.HTTPError:
+        raise HTTPException(503, "语音服务暂不可用，文字结果已保留") from None
 
 
 
@@ -1790,8 +2105,9 @@ async def render_heygem_lipsync(
     notify: Callable[[dict[str, Any]], Awaitable[None]],
     segment: int = 0,
     final: bool = True,
+    avatar_override: Path | None = None,
 ) -> None:
-    avatar = current_avatar()
+    avatar = avatar_override if avatar_override is not None else current_avatar()
     if avatar is None:
         await notify(
             {
@@ -1840,7 +2156,7 @@ async def render_heygem_lipsync(
             "pn": 0,
         }
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with httpx.AsyncClient(timeout=30,trust_env=False) as client:
                 response = await client.post(f"{HEYGEM_URL}/easy/submit", json=payload)
                 response.raise_for_status()
                 submitted = response.json()
@@ -1858,7 +2174,7 @@ async def render_heygem_lipsync(
             )
             deadline = asyncio.get_running_loop().time() + 30 * 60
             missing_checks = 0
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with httpx.AsyncClient(timeout=10,trust_env=False) as client:
                 while asyncio.get_running_loop().time() < deadline:
                     query = await client.get(
                         f"{HEYGEM_URL}/easy/query",
@@ -2148,6 +2464,10 @@ async def render_liveact_lipsync(
 # 而前端那边记着"关"，于是界面显示关掉了、后台还在吭哧吭哧渲染。
 # 现在以服务端为准，/api/config 会把它带给前端。
 def lipsync_enabled() -> bool:
+    if not HEYGEM_ENABLED:
+        return False
+    if AVATAR_MANAGED and (avatar_runtime is None or not avatar_runtime.is_ready()):
+        return False
     value = read_state().get("lipsync_enabled")
     return True if value is None else bool(value)
 
@@ -2164,7 +2484,14 @@ async def update_lipsync_enabled(request: Request) -> dict[str, Any]:
         payload = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="请求内容不是有效的 JSON。") from None
-    enabled = bool(payload.get("enabled", True))
+    if not isinstance(payload,dict) or set(payload)!={'enabled'} or type(payload['enabled']) is not bool:
+        raise HTTPException(422,'enabled必须为布尔值。')
+    enabled = payload['enabled']
+    if enabled and AVATAR_MANAGED:
+        if not avatar_runtime or not avatar_runtime.is_ready():
+            raise HTTPException(409,'请先在设置中选择并启动数字人后端。')
+        if current_avatar() is None:
+            raise HTTPException(409,'请先导入角色视频，再开启数字人。')
     persist_lipsync_enabled(enabled)
     logger.info("数字人开关 -> %s", "开" if enabled else "关")
     return {"ok": True, "enabled": enabled}
@@ -2184,9 +2511,24 @@ async def render_selected_lipsync(
     await render_heygem_lipsync(audio_path, transcript, notify, segment=segment, final=final)
 
 
+async def render_reply_segment(audio_path,transcript,notify,response_id=None,segment=0,final=True):
+    """Preserve already-generated speech if non-realtime video fails; never on cancel."""
+    async def correlated(event):
+        event=dict(event,response_id=response_id)
+        if event.get('type') in {'lipsync.error','lipsync.skipped'}:
+            event['audioFallbackUrl']='/media/audio/'+audio_path.name
+        await notify(event)
+    try:
+        await render_selected_lipsync(audio_path,transcript,correlated,segment=segment,final=final)
+    except asyncio.CancelledError:raise
+    except Exception:
+        await correlated({'type':'lipsync.error','segment':segment,'final':final,'message':'视频生成失败，保留本轮语音。'})
+
+
 @app.websocket("/ws/chat")
 async def chat_socket(client: WebSocket) -> None:
     await client.accept()
+    role_stage = client.query_params.get("role") == "1"
     client_id = str(client.query_params.get("client_id", "")).strip()[:128]
     claimed, displaced = await claim_chat_client(client, client_id)
     if not claimed:
@@ -2291,6 +2633,7 @@ async def chat_socket(client: WebSocket) -> None:
                 response_audio = bytearray()
                 transcript_parts: list[str] = []
                 segment_index = 0
+                current_response_id = None
 
                 def dispatch_segment(pcm: bytes, text: str, final: bool) -> None:
                     """把一段音频丢去渲染口型，不阻塞音频流继续往下收。"""
@@ -2300,8 +2643,9 @@ async def chat_socket(client: WebSocket) -> None:
                     turn_id = uuid.uuid4().hex
                     audio_path = save_response_audio(pcm, turn_id)
                     task = asyncio.create_task(
-                        render_selected_lipsync(
+                        render_reply_segment(
                             audio_path, text, notify,
+                            response_id=current_response_id,
                             segment=segment_index, final=final,
                         )
                     )
@@ -2313,12 +2657,13 @@ async def chat_socket(client: WebSocket) -> None:
                     event = json.loads(await upstream.recv())
                     event_type = event.get("type", "")
                     if event_type == "response.created":
+                        current_response_id=(event.get('response') or {}).get('id')
                         response_audio.clear()
                         transcript_parts.clear()
                         segment_index = 0
                     elif event_type in ("response.output_audio.delta", "response.audio.delta"):
                         delta = event.get("delta", "")
-                        if delta:
+                        if delta and not role_stage:
                             response_audio.extend(base64.b64decode(delta))
                     elif event_type in (
                         "response.output_audio_transcript.done",
@@ -2341,12 +2686,12 @@ async def chat_socket(client: WebSocket) -> None:
                         )
                         response_audio = bytearray()
                         transcript_parts = []
-                    elif event_type == "response.done":
+                    elif event_type == "response.done" and not role_stage:
                         await notify(
                             {
                                 "type": "lipsync.skipped",
-                "segment": segment,
-                "final": final,
+                "segment": segment_index,
+                "final": True,
                                 "engine": current_avatar_driver(),
                                 "reason": "本轮没有收到可用于口型的声音。",
                             }
@@ -2367,5 +2712,15 @@ async def chat_socket(client: WebSocket) -> None:
         with suppress(Exception):
             await client.close()
 
+
+@app.get("/role-assets/{filename}")
+def role_asset(filename: str):
+    allowed = {"role.json"} | {f"{state}.{ext}" for state in ("idle","listen","speak") for ext in ("mp4","webm")}
+    if filename not in allowed:
+        raise HTTPException(404)
+    path = STATIC_ROOT.parents[2] / "runtime" / "role-pack" / filename
+    if not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, headers={"Cache-Control":"no-store"})
 
 app.mount("/", StaticFiles(directory=STATIC_ROOT, html=True), name="static")

@@ -1,0 +1,8 @@
+{
+  "min_silence_ms": 1000,
+  "min_speech_ms": 200,
+  "thresh": 0.3,
+  "stt_gen_num_beams": 1,
+  "stt_initial_prompt": "",
+  "stt_gen_max_new_tokens": 256
+}
